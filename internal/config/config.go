@@ -1,0 +1,394 @@
+// Package config loads, validates and saves ~/.config/agents-teams/config.toml.
+// The JSON form of Config (json tags) is what the API and dashboard exchange.
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+type Config struct {
+	Server    Server              `toml:"server" json:"server"`
+	Policy    Policy              `toml:"policy" json:"policy"`
+	Classes   map[string]string   `toml:"classes" json:"classes"` // provider -> local|cloud|claude (overrides inference)
+	Limits    Limits              `toml:"limits" json:"limits"`
+	Roles     map[string]Role     `toml:"roles" json:"roles"`
+	Grants    map[string]Grant    `toml:"grants" json:"grants"` // caller pattern -> grant
+	Guidance  Guidance            `toml:"guidance" json:"guidance"`
+	Resources map[string]Resource `toml:"resources" json:"resources"`
+	Retention Retention           `toml:"retention" json:"retention"`
+	Notify    Notify              `toml:"notify" json:"notify"`
+	Workers   Workers             `toml:"workers" json:"workers"`
+	Providers map[string]ProvInfo `toml:"-" json:"providers,omitempty"` // discovered, read-only
+}
+
+type Server struct {
+	Listen string `toml:"listen" json:"listen"`
+}
+
+type Policy struct {
+	Master     bool   `toml:"master" json:"master"`
+	AskTimeout string `toml:"ask_timeout" json:"ask_timeout"`
+	MaxDepth   int    `toml:"max_depth" json:"max_depth"`
+	MaxHops    int    `toml:"max_hops" json:"max_hops"`
+	Rules      []Rule `toml:"rule" json:"rules"`
+}
+
+// Rule fields are glob patterns ("*" or empty = any). First match wins.
+type Rule struct {
+	From          string `toml:"from" json:"from"`         // caller: "user", "claude", "pi:*", "spawned:*", "claude-2", ...
+	To            string `toml:"to" json:"to"`             // "role:explorer", "claude", agent id
+	ToClass       string `toml:"to_class" json:"to_class"` // local|cloud|claude
+	Verb          string `toml:"verb" json:"verb"`         // delegate|create_task|message|ask_user
+	Profile       string `toml:"profile" json:"profile"`
+	Project       string `toml:"project" json:"project"` // glob on project dir
+	Action        string `toml:"action" json:"action"`   // allow|ask|deny
+	MaxConcurrent int    `toml:"max_concurrent" json:"max_concurrent,omitempty"`
+	MaxPerHour    int    `toml:"max_per_hour" json:"max_per_hour,omitempty"`
+	Fallback      string `toml:"fallback" json:"fallback,omitempty"` // "create_task": a denied delegate becomes a backlog card
+	Note          string `toml:"note" json:"note,omitempty"`
+}
+
+type Limits struct {
+	Class      map[string]int `toml:"class" json:"class"`             // concurrent spawned workers per class
+	MaxSpawned int            `toml:"max_spawned" json:"max_spawned"` // total
+}
+
+type Budget struct {
+	MaxTurns   int   `toml:"max_turns" json:"max_turns,omitempty"`
+	MaxMinutes int   `toml:"max_minutes" json:"max_minutes,omitempty"`
+	MaxTokens  int64 `toml:"max_tokens" json:"max_tokens,omitempty"`
+}
+
+type Role struct {
+	Description string   `toml:"description" json:"description"`
+	Profile     string   `toml:"profile" json:"profile"`
+	Models      []string `toml:"models" json:"models"`     // fallback chain, "harness:model", e.g. "pi:local/fast-model"
+	Guidance    string   `toml:"guidance" json:"guidance"` // appended to the worker's system prompt
+	Budget      Budget   `toml:"budget" json:"budget"`
+	Color       string   `toml:"color" json:"color,omitempty"` // dashboard card colour, "#rrggbb"; empty = automatic
+}
+
+type Grant struct {
+	Roles []string          `toml:"roles" json:"roles"`
+	When  map[string]string `toml:"when" json:"when"` // role -> when-to-use text for this caller
+}
+
+type Guidance struct {
+	Global  string            `toml:"global" json:"global"`
+	Harness map[string]string `toml:"harness" json:"harness"`
+	Project map[string]string `toml:"project" json:"project"` // glob on dir -> text
+}
+
+type Resource struct {
+	Kind     string `toml:"kind" json:"kind"` // counted|exclusive
+	Total    int    `toml:"total" json:"total"`
+	Reserved int    `toml:"reserved" json:"reserved"` // standing reservation (e.g. VRAM of loaded models)
+	Unit     string `toml:"unit" json:"unit,omitempty"`
+	Note     string `toml:"note" json:"note,omitempty"`
+}
+
+type Retention struct {
+	Audit       string `toml:"audit" json:"audit"`             // forever | <N>d | off
+	Transcripts string `toml:"transcripts" json:"transcripts"` // forever | <N>d | off
+}
+
+type Notify struct {
+	Desktop    bool   `toml:"desktop" json:"desktop"`
+	AgentsAway string `toml:"agents_away" json:"agents_away"` // never | always
+}
+
+type Workers struct {
+	IdleTimeout  string `toml:"idle_timeout" json:"idle_timeout"`
+	WorktreeRoot string `toml:"worktree_root" json:"worktree_root"` // default ~/.local/share/agents-teams/worktrees
+	ClaudeModel  string `toml:"claude_model" json:"claude_model"`
+}
+
+type ProvInfo struct {
+	BaseURL string   `json:"base_url"`
+	Class   string   `json:"class"`
+	Models  []string `json:"models"`
+}
+
+func Dir() string {
+	if d := os.Getenv("AT_CONFIG_DIR"); d != "" {
+		return d
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".config", "agents-teams")
+}
+
+func DataDir() string {
+	if d := os.Getenv("AT_DATA_DIR"); d != "" {
+		return d
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".local", "share", "agents-teams")
+}
+
+func Path() string { return filepath.Join(Dir(), "config.toml") }
+
+// Default is the config written on first run.
+func Default() *Config {
+	c := &Config{
+		Server: Server{Listen: "127.0.0.1:7878"},
+		Policy: Policy{
+			Master: true, AskTimeout: "5m", MaxDepth: 3, MaxHops: 6,
+			Rules: []Rule{
+				{From: "*", Profile: "full", Action: "deny", Note: "full access is never granted by default"},
+				{From: "user", Action: "allow", Note: "the human may do anything"},
+				{From: "*", Verb: "delegate", ToClass: "claude", Action: "ask", MaxConcurrent: 2, Note: "Claude workers spend Claude plan usage"},
+				{From: "spawned:*", Verb: "delegate", ToClass: "local", Action: "deny", Fallback: "create_task", Note: "workers may not start more GPU work; it becomes a backlog card"},
+				{From: "spawned:*", Verb: "delegate", ToClass: "cloud", Action: "allow", MaxConcurrent: 4},
+				{From: "*", Verb: "delegate", Action: "allow", MaxPerHour: 30},
+				{From: "*", Action: "allow"},
+			},
+		},
+		Classes: map[string]string{},
+		Limits:  Limits{Class: map[string]int{"local": 1, "cloud": 4, "claude": 2}, MaxSpawned: 8},
+		Roles: map[string]Role{
+			"explorer": {Description: "Read-only survey of a codebase; answers 'where is X' / 'how does Y work' with file:line citations.",
+				Profile: "read-only", Models: []string{"pi:local/fast-model", "opencode:opencode/deepseek-v4.1-flash-free"},
+				Guidance: "You are an explorer. Do not modify files. Read what you need and finish with a concise report that cites file paths with line numbers.",
+				Budget:   Budget{MaxTurns: 30, MaxMinutes: 15}},
+			"researcher": {Description: "Docs and web lookups; returns sourced answers.",
+				Profile: "read-web", Models: []string{"opencode:opencode/deepseek-v4.1-flash-free"},
+				Guidance: "You are a researcher. Find the answer in documentation or on the web and finish with a short answer plus source URLs.",
+				Budget:   Budget{MaxTurns: 30, MaxMinutes: 15}},
+			"tester": {Description: "Runs an existing build or test command and reports failures. Does not edit source.",
+				Profile: "shell", Models: []string{"pi:local/fast-model"},
+				Guidance: "You are a tester. Run the requested build/test commands, do not edit source files, and finish with a report of what passed and what failed (with the key error lines).",
+				Budget:   Budget{MaxTurns: 20, MaxMinutes: 30}},
+			"planner": {Description: "Turns a goal into concrete steps; no edits.",
+				Profile: "read-only", Models: []string{"opencode:opencode/deepseek-v4.1-flash-free", "pi:local/large-model"},
+				Guidance: "You are a planner. Do not modify files. Finish with a numbered plan; each step names the files involved.",
+				Budget:   Budget{MaxTurns: 30, MaxMinutes: 20}},
+			"reviewer": {Description: "Reviews a diff or worktree and reports findings.",
+				Profile: "read-only", Models: []string{"opencode:opencode/deepseek-v4.1-flash-free", "pi:local/large-model"},
+				Guidance: "You are a reviewer. Do not modify files. Finish with findings ranked by severity, each with file:line and a concrete failure scenario.",
+				Budget:   Budget{MaxTurns: 30, MaxMinutes: 20}},
+			"implementer": {Description: "Makes a change in its own git worktree and runs the tests.",
+				Profile: "edit-worktree", Models: []string{"claude:sonnet", "pi:local/large-model"},
+				Guidance: "You are an implementer working in your own git worktree. Make the change, run the relevant tests, commit on the worktree branch, and finish with a summary of what changed and the test results.",
+				Budget:   Budget{MaxTurns: 80, MaxMinutes: 60}},
+		},
+		Grants: map[string]Grant{
+			"claude": {Roles: []string{"explorer", "researcher", "tester"}, When: map[string]string{
+				"explorer":   "Surveys touching more than 5 files, or 'where is X' questions you would otherwise answer by reading many files.",
+				"researcher": "Docs and web lookups whose answer you will verify before relying on it.",
+				"tester":     "Run an existing build or test command and report failures. Not for writing tests or debugging.",
+			}},
+			"pi:*":       {Roles: []string{"explorer", "reviewer", "implementer"}},
+			"opencode:*": {Roles: []string{"explorer", "reviewer", "implementer"}},
+			"spawned:*":  {Roles: []string{"explorer"}},
+			"user":       {Roles: []string{"*"}},
+		},
+		Guidance: Guidance{
+			Global: "Delegate only work that is clearly smaller than doing it yourself, and verify results before relying on them. " +
+				"Acquire a lease (at_lease_acquire) before heavy GPU or CPU work, and release it when done.",
+			Harness: map[string]string{}, Project: map[string]string{},
+		},
+		Resources: map[string]Resource{
+			"cpu.threads": {Kind: "counted", Total: runtime.NumCPU(), Unit: "threads"},
+			"gpu":         {Kind: "exclusive", Total: 1, Note: "whole-GPU jobs (image/3D generation, training)"},
+		},
+		Retention: Retention{Audit: "forever", Transcripts: "30d"},
+		Notify:    Notify{Desktop: true, AgentsAway: "never"},
+		Workers:   Workers{IdleTimeout: "15m"},
+	}
+	return c
+}
+
+// Load reads the config file, writing the default first if it does not exist.
+func Load() (*Config, string, error) {
+	p := Path()
+	b, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		c := Default()
+		if err := Save(c); err != nil {
+			return nil, "", err
+		}
+		b, _ = os.ReadFile(p)
+		return c, string(b), nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	c, err := Parse(string(b))
+	return c, string(b), err
+}
+
+// Parse decodes TOML on top of zero values and validates it.
+func Parse(s string) (*Config, error) {
+	c := &Config{}
+	if _, err := toml.Decode(s, c); err != nil {
+		return nil, err
+	}
+	c.fill()
+	return c, c.Validate()
+}
+
+func (c *Config) fill() {
+	d := Default()
+	if c.Server.Listen == "" {
+		c.Server.Listen = d.Server.Listen
+	}
+	if c.Policy.AskTimeout == "" {
+		c.Policy.AskTimeout = d.Policy.AskTimeout
+	}
+	if c.Policy.MaxDepth == 0 {
+		c.Policy.MaxDepth = d.Policy.MaxDepth
+	}
+	if c.Policy.MaxHops == 0 {
+		c.Policy.MaxHops = d.Policy.MaxHops
+	}
+	if c.Classes == nil {
+		c.Classes = map[string]string{}
+	}
+	if c.Limits.Class == nil {
+		c.Limits.Class = map[string]int{}
+	}
+	if c.Limits.MaxSpawned == 0 {
+		c.Limits.MaxSpawned = d.Limits.MaxSpawned
+	}
+	if c.Roles == nil {
+		c.Roles = map[string]Role{}
+	}
+	if c.Grants == nil {
+		c.Grants = map[string]Grant{}
+	}
+	if c.Guidance.Harness == nil {
+		c.Guidance.Harness = map[string]string{}
+	}
+	if c.Guidance.Project == nil {
+		c.Guidance.Project = map[string]string{}
+	}
+	if c.Resources == nil {
+		c.Resources = map[string]Resource{}
+	}
+	if c.Retention.Audit == "" {
+		c.Retention.Audit = "forever"
+	}
+	if c.Retention.Transcripts == "" {
+		c.Retention.Transcripts = "30d"
+	}
+	if c.Notify.AgentsAway == "" {
+		c.Notify.AgentsAway = "never"
+	}
+	if c.Workers.IdleTimeout == "" {
+		c.Workers.IdleTimeout = "15m"
+	}
+	if c.Workers.WorktreeRoot == "" {
+		c.Workers.WorktreeRoot = filepath.Join(DataDir(), "worktrees")
+	}
+}
+
+func (c *Config) Validate() error {
+	if _, err := time.ParseDuration(c.Policy.AskTimeout); err != nil {
+		return fmt.Errorf("policy.ask_timeout: %v", err)
+	}
+	if _, err := time.ParseDuration(c.Workers.IdleTimeout); err != nil {
+		return fmt.Errorf("workers.idle_timeout: %v", err)
+	}
+	for i, r := range c.Policy.Rules {
+		switch r.Action {
+		case "allow", "ask", "deny":
+		default:
+			return fmt.Errorf("policy.rule[%d]: action must be allow, ask or deny, got %q", i, r.Action)
+		}
+		switch r.Verb {
+		case "", "*", "delegate", "create_task", "message", "ask_user":
+		default:
+			return fmt.Errorf("policy.rule[%d]: unknown verb %q", i, r.Verb)
+		}
+		if r.Fallback != "" && r.Fallback != "create_task" {
+			return fmt.Errorf("policy.rule[%d]: fallback must be create_task", i)
+		}
+	}
+	for name, r := range c.Roles {
+		if len(r.Models) == 0 {
+			return fmt.Errorf("roles.%s: needs at least one model", name)
+		}
+		for _, m := range r.Models {
+			h, _, ok := strings.Cut(m, ":")
+			if !ok || (h != "pi" && h != "claude" && h != "opencode") {
+				return fmt.Errorf("roles.%s: model %q must be harness:model with harness pi, claude or opencode", name, m)
+			}
+		}
+		switch r.Profile {
+		case "read-only", "read-web", "shell", "edit-worktree", "full":
+		default:
+			return fmt.Errorf("roles.%s: unknown profile %q", name, r.Profile)
+		}
+	}
+	for name, r := range c.Resources {
+		if r.Kind != "counted" && r.Kind != "exclusive" {
+			return fmt.Errorf("resources.%s: kind must be counted or exclusive", name)
+		}
+	}
+	for _, v := range []string{c.Retention.Audit, c.Retention.Transcripts} {
+		if _, err := ParseRetention(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ParseRetention returns the max age; 0 = forever, -1 = off (keep nothing).
+func ParseRetention(s string) (time.Duration, error) {
+	switch s {
+	case "forever":
+		return 0, nil
+	case "off":
+		return -1, nil
+	}
+	var n int
+	if _, err := fmt.Sscanf(s, "%dd", &n); err != nil || n <= 0 || !strings.HasSuffix(s, "d") {
+		return 0, fmt.Errorf("retention %q: use forever, off or <N>d", s)
+	}
+	return time.Duration(n) * 24 * time.Hour, nil
+}
+
+func Encode(c *Config) (string, error) {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(c); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+func Save(c *Config) error {
+	s, err := Encode(c)
+	if err != nil {
+		return err
+	}
+	return SaveRaw(s)
+}
+
+func SaveRaw(s string) error {
+	if err := os.MkdirAll(Dir(), 0o700); err != nil {
+		return err
+	}
+	tmp := Path() + ".tmp"
+	if err := os.WriteFile(tmp, []byte(s), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, Path())
+}
+
+func (c *Config) AskTimeout() time.Duration {
+	d, _ := time.ParseDuration(c.Policy.AskTimeout)
+	return d
+}
+
+func (c *Config) IdleTimeout() time.Duration {
+	d, _ := time.ParseDuration(c.Workers.IdleTimeout)
+	return d
+}

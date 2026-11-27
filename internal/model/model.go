@@ -1,0 +1,167 @@
+// Package model holds the JSON types the broker exchanges (see docs/API.md).
+package model
+
+import (
+	"encoding/json"
+	"time"
+)
+
+type Usage struct {
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	CostUSD      float64 `json:"cost_usd"`
+}
+
+type Agent struct {
+	ID        string    `json:"id"`
+	Kind      string    `json:"kind"` // attached | spawned
+	Harness   string    `json:"harness"`
+	Model     string    `json:"model"`
+	Class     string    `json:"class,omitempty"`
+	Role      string    `json:"role,omitempty"`
+	Cwd       string    `json:"cwd"`
+	Pid       int       `json:"pid,omitempty"`
+	State     string    `json:"state"` // idle | working | waiting_user | waiting_peer | queued | exited
+	TaskID    string    `json:"task_id,omitempty"`
+	Parent    string    `json:"parent,omitempty"`
+	Name      string    `json:"name,omitempty"`
+	Session   string    `json:"session,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+	ExitedAt  time.Time `json:"exited_at,omitempty"`
+	ExitNote  string    `json:"exit_note,omitempty"`
+	Usage     Usage     `json:"usage"`
+	Turns     int       `json:"turns"`
+}
+
+type Budget struct {
+	MaxTurns   int   `json:"max_turns,omitempty"`
+	MaxTokens  int64 `json:"max_tokens,omitempty"`
+	MaxMinutes int   `json:"max_minutes,omitempty"`
+}
+
+const (
+	TaskBacklog         = "backlog"
+	TaskQueued          = "queued"
+	TaskPendingApproval = "pending_approval"
+	TaskWorking         = "working"
+	TaskNeedsUser       = "needs_user"
+	TaskDone            = "done"
+)
+
+type Task struct {
+	ID         string    `json:"id"`
+	Title      string    `json:"title"`
+	Body       string    `json:"body"`
+	State      string    `json:"state"`
+	Role       string    `json:"role,omitempty"`
+	AgentID    string    `json:"agent_id,omitempty"`
+	CreatedBy  string    `json:"created_by"`
+	ProjectDir string    `json:"project_dir,omitempty"`
+	Worktree   string    `json:"worktree,omitempty"`
+	Branch     string    `json:"branch,omitempty"`
+	Chain      []string  `json:"chain"`
+	Outcome    string    `json:"outcome,omitempty"` // completed | failed | blocked | denied | closed | budget | aborted
+	Result     string    `json:"result,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	StartedAt  time.Time `json:"started_at,omitempty"`
+	Budget     Budget    `json:"budget"`
+	// Scheduling (set at delegate time)
+	Profile    string   `json:"profile,omitempty"`
+	Candidates []string `json:"candidates,omitempty"` // harness:model chain still allowed by policy
+	Model      string   `json:"model,omitempty"`      // the one that got started
+	RuleIndex  int      `json:"rule_index"`
+	TargetID   string   `json:"target_id,omitempty"` // delegate to an existing agent
+	Note       string   `json:"note,omitempty"`
+}
+
+type Post struct {
+	ID      int64     `json:"id"`
+	Channel string    `json:"channel"`
+	Author  string    `json:"author"`
+	Text    string    `json:"text"`
+	TS      time.Time `json:"ts"`
+}
+
+type Event struct {
+	Seq   int64           `json:"seq"`
+	TS    time.Time       `json:"ts"`
+	Type  string          `json:"type"`
+	Agent string          `json:"agent,omitempty"`
+	Task  string          `json:"task,omitempty"`
+	To    string          `json:"to,omitempty"`
+	Data  json.RawMessage `json:"data"`
+}
+
+type Lease struct {
+	ID         string    `json:"id"`
+	Resource   string    `json:"resource"`
+	Amount     int       `json:"amount"`
+	Exclusive  bool      `json:"exclusive"`
+	Owner      string    `json:"owner"`
+	Reason     string    `json:"reason"`
+	AcquiredAt time.Time `json:"acquired_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+type Resource struct {
+	Name     string  `json:"name"`
+	Kind     string  `json:"kind"`
+	Total    int     `json:"total"`
+	Used     int     `json:"used"`
+	Reserved int     `json:"reserved"`
+	Unit     string  `json:"unit,omitempty"`
+	Note     string  `json:"note,omitempty"`
+	Holders  []Lease `json:"holders"`
+}
+
+type Approval struct {
+	ID        string    `json:"id"`
+	From      string    `json:"from"`
+	Verb      string    `json:"verb"`
+	Target    string    `json:"target"`
+	Role      string    `json:"role,omitempty"`
+	Class     string    `json:"class,omitempty"`
+	TaskID    string    `json:"task_id,omitempty"`
+	Summary   string    `json:"summary"`
+	State     string    `json:"state"` // pending | allowed | blocked | expired
+	CreatedAt time.Time `json:"created_at"`
+	DecidedBy string    `json:"decided_by,omitempty"`
+	DecidedAt time.Time `json:"decided_at,omitempty"`
+}
+
+type Question struct {
+	ID        string    `json:"id"`
+	From      string    `json:"from"`
+	To        string    `json:"to"`
+	TaskID    string    `json:"task_id,omitempty"`
+	Text      string    `json:"text"`
+	Options   []string  `json:"options,omitempty"`
+	Answer    string    `json:"answer,omitempty"`
+	Answered  bool      `json:"answered"`
+	CreatedAt time.Time `json:"created_at"`
+	// Harness-level question (permission prompt etc.) from a worker; answered through the adapter.
+	WorkerQID string `json:"worker_qid,omitempty"`
+}
+
+type GuideRole struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	When        string   `json:"when,omitempty"`
+	Profile     string   `json:"profile"`
+	Class       string   `json:"class"`
+	Models      []string `json:"models"`
+	Action      string   `json:"action"` // allow | ask | deny (for this caller, first allowed model)
+}
+
+type Guide struct {
+	AgentID    string            `json:"agent_id"`
+	Enabled    bool              `json:"enabled"`
+	Master     bool              `json:"master"`
+	Paused     bool              `json:"paused"`
+	Guidance   string            `json:"guidance"`
+	Roles      []GuideRole       `json:"roles"`
+	Can        map[string]string `json:"can"`
+	LeasesHint string            `json:"leases_hint"`
+	HowToWait  string            `json:"how_to_wait,omitempty"`
+}

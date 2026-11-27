@@ -1,0 +1,621 @@
+package broker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/atretador/agents.teams/internal/adapter"
+	"github.com/atretador/agents.teams/internal/config"
+	"github.com/atretador/agents.teams/internal/model"
+	"github.com/atretador/agents.teams/internal/policy"
+)
+
+type delivery struct {
+	text string
+	mode adapter.Mode
+}
+
+type agentRT struct {
+	model.Agent
+	worker      adapter.Worker
+	outbox      chan delivery
+	inboxCursor int64
+	lastHops    int // hop count of the last agent→agent message this agent received
+	busy        bool
+	lastActive  time.Time
+	pendingIn   int // messages queued while busy: each runs as its own turn after the current one
+	workerQs    map[string]string // our question id -> worker question id
+}
+
+func pidAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
+// Caller builds the policy identity for an agent id ("" or "user" = the human).
+func (b *Broker) Caller(id string) (policy.Caller, error) {
+	if id == "" || id == "user" {
+		return policy.Caller{ID: "user", Kind: "user"}, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a, ok := b.agents[id]
+	if !ok || a.State == "exited" {
+		return policy.Caller{}, errf("not_found", "unknown or exited agent %q (register first)", id)
+	}
+	return policy.Caller{ID: a.ID, Kind: a.Kind, Harness: a.Harness, Project: a.Cwd}, nil
+}
+
+func (b *Broker) callerLocked(id string) policy.Caller {
+	if a, ok := b.agents[id]; ok {
+		return policy.Caller{ID: a.ID, Kind: a.Kind, Harness: a.Harness, Project: a.Cwd}
+	}
+	return policy.Caller{ID: "user", Kind: "user"}
+}
+
+type RegisterParams struct {
+	Harness string `json:"harness"`
+	Cwd     string `json:"cwd"`
+	Pid     int    `json:"pid"`
+	Name    string `json:"name"`
+	Model   string `json:"model"`
+}
+
+func (b *Broker) Register(p RegisterParams) (string, error) {
+	switch p.Harness {
+	case "claude", "pi", "opencode":
+	default:
+		return "", errf("bad_request", "harness must be claude, pi or opencode")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, a := range b.agents {
+		if a.Kind == "attached" && a.State != "exited" && p.Pid > 0 && a.Pid == p.Pid && a.Harness == p.Harness {
+			if p.Model != "" {
+				a.Model = p.Model
+			}
+			return a.ID, nil
+		}
+	}
+	id := b.nextID(p.Harness)
+	a := &agentRT{Agent: model.Agent{ID: id, Kind: "attached", Harness: p.Harness, Model: p.Model, Cwd: p.Cwd, Pid: p.Pid,
+		Name: p.Name, State: "idle", StartedAt: time.Now()}, lastActive: time.Now()}
+	a.Class = b.classOf(p.Harness + ":" + p.Model)
+	a.inboxCursor = b.seq
+	b.agents[id] = a
+	b.saveAgent(a)
+	b.emit("agent.registered", id, "", "", a.Agent)
+	return id, nil
+}
+
+func (b *Broker) Unregister(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if a, ok := b.agents[id]; ok && a.Kind == "attached" {
+		b.agentGoneLocked(a, "unregistered")
+	}
+}
+
+// agentGoneLocked marks an agent exited and cleans up after it.
+func (b *Broker) agentGoneLocked(a *agentRT, note string) {
+	if a.State == "exited" {
+		return
+	}
+	a.State, a.ExitedAt, a.ExitNote = "exited", time.Now(), note
+	a.busy = false
+	if a.outbox != nil {
+		close(a.outbox)
+		a.outbox = nil
+	}
+	for _, l := range b.leases.ReleaseOwner(a.ID) {
+		b.emit("lease.released", a.ID, "", "", l)
+		b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
+	}
+	if t := b.tasks[a.TaskID]; t != nil && t.State != model.TaskDone && t.State != model.TaskBacklog {
+		b.finishTaskLocked(t, "failed", "worker exited: "+note)
+	}
+	// tasks assigned to an attached session go back to the backlog
+	for _, t := range b.tasks {
+		if t.AgentID == a.ID && t.State != model.TaskDone && a.Kind == "attached" {
+			t.State, t.AgentID, t.Note = model.TaskBacklog, "", "assignee "+a.ID+" left"
+			b.saveTask(t)
+		}
+	}
+	b.saveAgent(a)
+	b.emit("agent.exited", a.ID, a.TaskID, "", map[string]any{"note": note})
+	if a.Kind == "spawned" {
+		b.cleanupWorktreeLocked(b.tasks[a.TaskID])
+	}
+	go b.schedule()
+}
+
+func (b *Broker) setStateLocked(a *agentRT, state string) {
+	if a.State == state || a.State == "exited" {
+		return
+	}
+	a.State = state
+	b.emit("agent.state", a.ID, a.TaskID, "", map[string]string{"state": state})
+}
+
+// ---- spawning workers ----
+
+// startWorker runs outside mu: creates the worktree, starts the harness, and wires events.
+// On failure it tries the next candidate model.
+func (b *Broker) startWorker(taskID string) {
+	b.mu.Lock()
+	t := b.tasks[taskID]
+	if t == nil || t.State != model.TaskWorking || t.AgentID != "" {
+		b.mu.Unlock()
+		return
+	}
+	cands := append([]string(nil), t.Candidates...)
+	role := b.cfg.Roles[t.Role]
+	b.mu.Unlock()
+
+	var lastErr error
+	for _, cand := range cands {
+		b.mu.Lock()
+		if !b.classHasRoomLocked(b.classOf(cand)) {
+			b.mu.Unlock()
+			continue
+		}
+		harness, mdl := policy.SplitModel(cand)
+		ad := b.opts.Adapters[harness]
+		if ad == nil {
+			b.mu.Unlock()
+			lastErr = fmt.Errorf("no adapter for %s", harness)
+			continue
+		}
+		id := b.nextID(harness)
+		a := &agentRT{Agent: model.Agent{ID: id, Kind: "spawned", Harness: harness, Model: mdl, Class: b.classOf(cand), Role: t.Role,
+			Cwd: t.ProjectDir, State: "working", TaskID: t.ID, Parent: t.CreatedBy, StartedAt: time.Now()},
+			lastActive: time.Now(), busy: true, workerQs: map[string]string{}}
+		a.inboxCursor = b.seq
+		b.agents[id] = a
+		t.AgentID, t.Model = id, cand
+		if t.StartedAt.IsZero() {
+			t.StartedAt = time.Now()
+		}
+		b.saveTask(t)
+		b.emit("agent.registered", id, t.ID, "", a.Agent)
+		cwd := t.ProjectDir
+		needWT := t.Profile == string(adapter.ProfileEditWorktree)
+		b.mu.Unlock()
+
+		if needWT {
+			wt, branch, err := b.makeWorktree(t.ProjectDir, t.ID)
+			if err != nil {
+				b.mu.Lock()
+				t.AgentID, a.TaskID = "", ""
+				b.agentGoneLocked(a, "worktree: "+err.Error())
+				b.finishTaskLocked(t, "failed", "could not create a worktree: "+err.Error())
+				b.mu.Unlock()
+				return
+			}
+			cwd = wt
+			b.mu.Lock()
+			t.Worktree, t.Branch, a.Cwd = wt, branch, wt
+			b.saveTask(t)
+			b.mu.Unlock()
+		}
+
+		spec := adapter.Spec{
+			AgentID: id, Model: mdl, Cwd: cwd, Profile: adapter.Profile(t.Profile),
+			SystemAppend: b.workerSystemPrompt(a, t, role),
+			Env:          map[string]string{"AT_AGENT_ID": id, "AT_SOCKET": b.opts.Socket},
+			MCPCommand:   b.opts.MCPCommand, PiExtension: b.opts.PiExtension,
+		}
+		ctx, cancel := context.WithTimeout(b.ctx, 2*time.Minute)
+		w, err := ad.Start(ctx, spec)
+		cancel()
+		b.mu.Lock()
+		if err != nil {
+			lastErr = err
+			b.emit("agent.text", id, t.ID, "", map[string]any{"text": "start failed: " + err.Error(), "error": true})
+			a.TaskID = "" // don't fail the task, try the next model
+			b.agentGoneLocked(a, "start failed: "+err.Error())
+			t.AgentID = ""
+			b.postLocked("task:"+t.ID, "agents.teams", fmt.Sprintf("%s failed to start (%v); trying the next model", cand, err))
+			b.mu.Unlock()
+			continue
+		}
+		a.worker = w
+		a.outbox = make(chan delivery, 64)
+		go b.deliverLoop(a.ID, w, a.outbox)
+		go b.pump(a.ID, w)
+		a.outbox <- delivery{text: b.taskPrompt(t), mode: adapter.ModePrompt}
+		b.saveAgent(a)
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Lock()
+	if t.AgentID == "" && t.State == model.TaskWorking {
+		if lastErr == nil {
+			// no room right now: back to the queue
+			t.State = model.TaskQueued
+			b.saveTask(t)
+		} else {
+			b.finishTaskLocked(t, "failed", "no model in the chain could start: "+lastErr.Error())
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *Broker) deliverLoop(id string, w adapter.Worker, ch chan delivery) {
+	for d := range ch {
+		ctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
+		if err := w.Send(ctx, d.text, d.mode); err != nil {
+			b.mu.Lock()
+			b.emit("agent.text", id, "", "", map[string]any{"text": "delivery failed: " + err.Error(), "error": true})
+			b.mu.Unlock()
+		}
+		cancel()
+	}
+}
+
+func (b *Broker) workerSystemPrompt(a *agentRT, t *model.Task, role config.Role) string {
+	var sb strings.Builder
+	sb.WriteString(role.Guidance)
+	fmt.Fprintf(&sb, "\n\nYou are agents.teams worker %s (role %s), working on task %s for %s.", a.ID, t.Role, t.ID, t.CreatedBy)
+	sb.WriteString(" Your final message of each turn is sent back to them as the task result, so make it a complete, self-contained report.")
+	sb.WriteString(" If you are blocked on a decision, use at_ask (to \"" + t.CreatedBy + "\" or \"user\") and then end your turn; the answer arrives as your next message.")
+	sb.WriteString(" Before heavy CPU or GPU work, call at_lease_acquire and use only the amount granted.")
+	if g := b.cfg.Guidance.Global; g != "" {
+		sb.WriteString("\n\n" + g)
+	}
+	return sb.String()
+}
+
+func (b *Broker) taskPrompt(t *model.Task) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[agents.teams task %s from %s]\n", t.ID, t.CreatedBy)
+	if t.Title != "" && t.Title != t.Body {
+		sb.WriteString("# " + t.Title + "\n\n")
+	}
+	sb.WriteString(t.Body)
+	if t.Worktree != "" {
+		fmt.Fprintf(&sb, "\n\nYou are in a git worktree on branch %s (created from %s). Commit your work on this branch.", t.Branch, t.ProjectDir)
+	}
+	return sb.String()
+}
+
+// pump turns adapter events into broker state and events.
+func (b *Broker) pump(id string, w adapter.Worker) {
+	for ev := range w.Events() {
+		b.mu.Lock()
+		a := b.agents[id]
+		if a == nil {
+			b.mu.Unlock()
+			continue
+		}
+		t := b.tasks[a.TaskID]
+		tid := a.TaskID
+		a.lastActive = time.Now()
+		switch ev.Kind {
+		case adapter.EvSession:
+			a.Session = ev.Session
+			b.saveAgent(a)
+		case adapter.EvTurnStart:
+			a.busy = true
+			b.setStateLocked(a, "working")
+			if t != nil && t.State == model.TaskDone && t.Outcome == "completed" {
+				t.State, t.Outcome = model.TaskWorking, ""
+				b.saveTask(t)
+			}
+		case adapter.EvText:
+			b.emit("agent.text", id, tid, "", map[string]any{"text": ev.Text})
+		case adapter.EvToolStart:
+			b.emit("agent.tool", id, tid, "", map[string]any{"tool": ev.Tool, "phase": "start", "detail": ev.Detail, "input": ev.Detail})
+		case adapter.EvToolEnd:
+			b.emit("agent.tool", id, tid, "", map[string]any{"tool": ev.Tool, "phase": "end", "detail": ev.Detail, "output": ev.Detail, "is_error": ev.IsError})
+		case adapter.EvUsage:
+			a.Usage = model.Usage{InputTokens: ev.Usage.InputTokens, OutputTokens: ev.Usage.OutputTokens, CostUSD: ev.Usage.CostUSD}
+			b.emit("agent.usage", id, tid, "", map[string]any{"usage": a.Usage})
+			if t != nil && t.Budget.MaxTokens > 0 && a.Usage.InputTokens+a.Usage.OutputTokens > t.Budget.MaxTokens && t.State != model.TaskDone {
+				b.finishTaskLocked(t, "budget", fmt.Sprintf("token budget of %d used up", t.Budget.MaxTokens))
+				go w.Close()
+			}
+		case adapter.EvTurnEnd:
+			a.busy = false
+			a.Turns++
+			b.saveAgent(a)
+			b.setStateLocked(a, "idle")
+			if t != nil {
+				b.turnEndedLocked(a, t, ev.Text, w)
+			}
+		case adapter.EvQuestion:
+			qid := b.nextID("q")
+			to := "user"
+			q := &model.Question{ID: qid, From: id, To: to, TaskID: tid, Text: ev.Text, Options: ev.Options, CreatedAt: time.Now(), WorkerQID: ev.QuestionID}
+			b.questions[qid] = q
+			a.workerQs[qid] = ev.QuestionID
+			b.st.Put("question", qid, q)
+			b.setStateLocked(a, "waiting_user")
+			if t != nil && t.State == model.TaskWorking {
+				t.State = model.TaskNeedsUser
+				b.saveTask(t)
+			}
+			b.emit("question", id, tid, to, questionData(q))
+			go b.notifyUser(fmt.Sprintf("%s asks", id), ev.Text)
+		case adapter.EvError:
+			b.emit("agent.text", id, tid, "", map[string]any{"text": ev.Text, "error": true})
+		case adapter.EvExit:
+			a.worker = nil
+			b.agentGoneLocked(a, firstNonEmpty(ev.Text, "exited"))
+		}
+		b.mu.Unlock()
+	}
+	b.mu.Lock()
+	if a := b.agents[id]; a != nil && a.State != "exited" {
+		a.worker = nil
+		b.agentGoneLocked(a, "event stream ended")
+	}
+	b.mu.Unlock()
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, x := range s {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
+}
+
+func (b *Broker) turnEndedLocked(a *agentRT, t *model.Task, text string, w adapter.Worker) {
+	if a.pendingIn > 0 {
+		// more input is queued (e.g. an answer that arrived mid-turn): this turn is not the final one
+		a.pendingIn--
+		a.busy = true
+		b.setStateLocked(a, "working")
+		return
+	}
+	if t.State == model.TaskDone {
+		return
+	}
+	// waiting on its own question: not finished yet
+	for _, q := range b.questions {
+		if q.From == a.ID && !q.Answered && q.WorkerQID == "" {
+			t.State = model.TaskNeedsUser
+			if q.To != "user" {
+				b.setStateLocked(a, "waiting_peer")
+			} else {
+				b.setStateLocked(a, "waiting_user")
+			}
+			t.Result = text
+			b.saveTask(t)
+			return
+		}
+	}
+	if t.Budget.MaxTurns > 0 && a.Turns >= t.Budget.MaxTurns {
+		b.finishTaskLocked(t, "budget", fmt.Sprintf("turn budget of %d used up", t.Budget.MaxTurns))
+		go w.Close()
+		return
+	}
+	t.Result = text
+	b.finishTaskLocked(t, "completed", "")
+}
+
+// finishTaskLocked marks a task done and reports the result to whoever delegated it.
+func (b *Broker) finishTaskLocked(t *model.Task, outcome, note string) {
+	t.State, t.Outcome = model.TaskDone, outcome
+	if note != "" {
+		t.Note = note
+	}
+	b.saveTask(t)
+	data := map[string]any{"task_id": t.ID, "title": t.Title, "agent": t.AgentID, "role": t.Role, "outcome": outcome, "result": t.Result, "note": t.Note}
+	b.emit("task.result", t.AgentID, t.ID, t.CreatedBy, data)
+	b.pushToAgentLocked(t.CreatedBy, fmt.Sprintf("[agents.teams] task %s (%s on %s) %s.%s\n\n%s", t.ID, t.Role, t.AgentID, outcome,
+		optional(" "+note), t.Result), adapter.ModeFollowUp)
+	if t.CreatedBy == "user" {
+		go b.notifyUser(fmt.Sprintf("Task %s %s", t.ID, outcome), truncate(firstNonEmpty(t.Title, t.Body), 120))
+	}
+	if t.Worktree != "" {
+		b.postLocked("task:"+t.ID, "agents.teams", fmt.Sprintf("worktree %s (branch %s) — review and merge, or close the card to remove it if unchanged", t.Worktree, t.Branch))
+	}
+	go b.schedule()
+}
+
+func optional(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return s
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+// pushToAgentLocked delivers text into a spawned worker's conversation. Attached
+// sessions and the user read it from their inbox instead (the event was emitted already).
+func (b *Broker) pushToAgentLocked(id, text string, mode adapter.Mode) bool {
+	a := b.agents[id]
+	if a == nil || a.Kind != "spawned" || a.outbox == nil || a.State == "exited" {
+		return false
+	}
+	select {
+	case a.outbox <- delivery{text: text, mode: mode}:
+		// pi and claude merge a steer into the running turn; everything else gets its own turn
+		if a.busy && (mode != adapter.ModeSteer || a.Harness == "opencode") {
+			a.pendingIn++
+		}
+		a.busy = true
+		return true
+	default:
+		return false
+	}
+}
+
+// ---- classes and capacity ----
+
+func (b *Broker) classOf(harnessModel string) string {
+	h, m := policy.SplitModel(harnessModel)
+	if h == "claude" {
+		return "claude"
+	}
+	prov, _, _ := strings.Cut(m, "/")
+	if c, ok := b.cfg.Classes[prov]; ok && c != "" {
+		return c
+	}
+	if p, ok := b.providers[prov]; ok {
+		return p.Class
+	}
+	return "cloud"
+}
+
+func (b *Broker) runningInClassLocked(class string) int {
+	n := 0
+	for _, a := range b.agents {
+		if a.Kind == "spawned" && a.State != "exited" && a.Class == class {
+			n++
+		}
+	}
+	return n
+}
+
+func (b *Broker) spawnedLocked() int {
+	n := 0
+	for _, a := range b.agents {
+		if a.Kind == "spawned" && a.State != "exited" {
+			n++
+		}
+	}
+	return n
+}
+
+func (b *Broker) classHasRoomLocked(class string) bool {
+	if b.cfg.Limits.MaxSpawned > 0 && b.spawnedLocked() >= b.cfg.Limits.MaxSpawned {
+		return false
+	}
+	if lim, ok := b.cfg.Limits.Class[class]; ok && lim >= 0 && b.runningInClassLocked(class) >= lim {
+		return false
+	}
+	if class == "local" {
+		// a whole-GPU lease blocks local inference workers
+		for name, r := range b.cfg.Resources {
+			if r.Kind == "exclusive" && strings.HasPrefix(name, "gpu") && b.leases.HeldByOther(name, "") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// discoverProviders reads pi's models.json to learn which providers are local.
+func discoverProviders() map[string]config.ProvInfo {
+	out := map[string]config.ProvInfo{}
+	h, _ := os.UserHomeDir()
+	raw, err := os.ReadFile(filepath.Join(h, ".pi", "agent", "models.json"))
+	if err != nil {
+		return out
+	}
+	var mj struct {
+		Providers map[string]struct {
+			BaseURL string `json:"baseUrl"`
+			Models  []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if json.Unmarshal(raw, &mj) != nil {
+		return out
+	}
+	for name, p := range mj.Providers {
+		class := "cloud"
+		if isLocalURL(p.BaseURL) {
+			class = "local"
+		}
+		info := config.ProvInfo{BaseURL: p.BaseURL, Class: class}
+		for _, m := range p.Models {
+			info.Models = append(info.Models, m.ID)
+		}
+		sort.Strings(info.Models)
+		out[name] = info
+	}
+	return out
+}
+
+func isLocalURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
+}
+
+// ---- worktrees ----
+
+func (b *Broker) makeWorktree(dir, taskID string) (string, string, error) {
+	if dir == "" {
+		return "", "", fmt.Errorf("task has no project_dir")
+	}
+	top, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("%s is not a git repository", dir)
+	}
+	repo := strings.TrimSpace(string(top))
+	b.mu.Lock()
+	root := b.cfg.Workers.WorktreeRoot
+	b.mu.Unlock()
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", "", err
+	}
+	wt := filepath.Join(root, filepath.Base(repo)+"-"+taskID)
+	branch := "at/" + taskID
+	out, err := exec.Command("git", "-C", repo, "worktree", "add", "-b", branch, wt, "HEAD").CombinedOutput()
+	if err != nil {
+		return "", "", fmt.Errorf("git worktree add: %s", strings.TrimSpace(string(out)))
+	}
+	return wt, branch, nil
+}
+
+// cleanupWorktreeLocked removes a task's worktree when it holds no changes:
+// a clean working tree and no commits beyond the project's current HEAD.
+func (b *Broker) cleanupWorktreeLocked(t *model.Task) {
+	if t == nil || t.Worktree == "" {
+		return
+	}
+	id, wt, branch, project := t.ID, t.Worktree, t.Branch, t.ProjectDir
+	go func() {
+		status, err := exec.Command("git", "-C", wt, "status", "--porcelain").Output()
+		if err != nil || len(strings.TrimSpace(string(status))) > 0 {
+			return // gone already, or uncommitted changes: keep for review
+		}
+		base, err := exec.Command("git", "-C", project, "rev-parse", "HEAD").Output()
+		if err != nil {
+			return
+		}
+		if exec.Command("git", "-C", wt, "merge-base", "--is-ancestor", "HEAD", strings.TrimSpace(string(base))).Run() != nil {
+			return // the branch has commits the project does not: keep for review
+		}
+		exec.Command("git", "-C", project, "worktree", "remove", wt).Run()
+		exec.Command("git", "-C", project, "branch", "-D", branch).Run()
+		exec.Command("git", "-C", project, "worktree", "prune").Run()
+		b.mu.Lock()
+		if tt := b.tasks[id]; tt != nil {
+			tt.Note = strings.TrimSpace(tt.Note + " (worktree had no changes and was removed)")
+			tt.Worktree = ""
+			b.saveTask(tt)
+		}
+		b.mu.Unlock()
+	}()
+}

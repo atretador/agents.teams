@@ -1,0 +1,144 @@
+# agents.teams broker API (v1)
+
+The daemon (`agents-teams serve`) serves one HTTP API on two listeners:
+
+| Listener | Address | Auth |
+|---|---|---|
+| Unix socket | `$AT_SOCKET`, default `$XDG_RUNTIME_DIR/agents-teams/broker.sock` (mode 0600) | none (file permissions) |
+| TCP | `127.0.0.1:7878` (config `server.listen`) | `Authorization: Bearer <token>` header or `?token=<token>` query. Token file: `~/.config/agents-teams/token` |
+
+The dashboard is served from `GET /` on the TCP listener; `agents-teams dashboard`
+opens `http://127.0.0.1:7878/?token=<token>`. The page should keep the token in
+`localStorage` and strip it from the URL.
+
+## Identity
+
+Every request carries the caller in header `X-AT-Agent: <agent id>`.
+- Missing header, or `user` = the human (CLI, dashboard).
+- Spawned workers get `AT_AGENT_ID` in their environment; their MCP shim / pi extension sends it.
+- Attached sessions call `register` first and use the returned id.
+
+## RPC
+
+`POST /rpc` with body `{"method": "<name>", "params": {...}}`.
+Reply: `{"result": ...}` or `{"error": {"code": "<code>", "message": "..."}}` (HTTP 200 either way;
+HTTP 401 for bad token). Error codes: `bad_request`, `not_found`, `denied`, `conflict`, `internal`.
+
+### Participants
+
+| Method | Params | Result |
+|---|---|---|
+| `register` | `{harness: "claude"\|"pi"\|"opencode", cwd, pid, name?, model?}` | `{agent_id}` — an attached participant. Liveness is tracked by `pid`. Re-registering the same pid returns the same id. |
+| `unregister` | `{}` | `{}` |
+| `agents.list` | `{all?: bool}` | `{agents: [Agent]}` (live only unless `all`) |
+| `abort` | `{id}` | `{}` — abort a spawned worker's current turn |
+| `close` | `{id}` | `{}` — terminate a spawned worker; its card goes to `done` with outcome `closed` if open |
+| `transcript` | `{id, last_n?: 50}` | `{events: [Event]}` — `agent.*` events of that agent |
+
+### Guidance & status
+
+| Method | Params | Result |
+|---|---|---|
+| `guide` | `{}` | `Guide` (see types). Only the caller's granted roles are included. |
+| `status` | `{}` | `{agents: [Agent], tasks: [Task] (not done), leases: [Lease], resources: [Resource], approvals: [Approval] (pending), ops: [Post] (last 10), master: bool, paused: bool}` |
+
+### Delegation & messaging
+
+| Method | Params | Result |
+|---|---|---|
+| `delegate` | `{role?, to?, task, title?, project_dir?}` — exactly one of `role` (a granted role) or `to` (a live agent id) | `{task_id, state, agent_id?, reason?}`. `state` is `running`, `queued`, `pending_approval`, `backlog` (denied but kept as an unassigned card) or `denied`. |
+| `send` | `{to, text, mode?: "prompt"\|"steer"\|"follow_up", task_id?}` | `{message_id, delivered: bool}` — `to` is an agent id or `user` |
+| `inbox` | `{since?: cursor}` | `{items: [Event], cursor}` — events addressed to the caller: `message`, `answer`, `question` (to caller), `task.result`, `approval.decided` for its requests |
+| `wait` | `{ids?: [agent or task ids], me?: bool, cursor?: int, timeout_s?: 60 (max 300)}` | `{events: [Event], cursor, timed_out}` — blocks until a matching event after `cursor`. `me` matches the caller's inbox events. `ids` matches events whose `agent` or `task` is in the list. With neither, any event. |
+| `ask` | `{to: "user"\|agent id, question, options?: [string], task_id?}` | `{question_id}` — answer arrives as an `answer` event to the asker |
+| `answer` | `{question_id, text}` | `{}` |
+
+### Board
+
+| Method | Params | Result |
+|---|---|---|
+| `task.create` | `{title, body?, project_dir?, role?}` | `Task` (state `backlog`) |
+| `task.update` | `{id, state?, title?, body?, outcome?}` | `Task` |
+| `task.comment` | `{id, text}` | `Post` |
+| `task.claim` | `{id}` | `Task` — assign to caller, state `working` |
+| `task.list` | `{state?, limit?: 200}` | `{tasks: [Task]}` |
+| `task.get` | `{id}` | `{task: Task, thread: [Post], events: [Event]}` |
+
+Task states: `backlog`, `queued`, `pending_approval`, `working`, `needs_user`, `done`.
+
+### Channels
+
+| Method | Params | Result |
+|---|---|---|
+| `post` | `{channel, text}` — channel `ops`, `lobby` or `task:<id>` | `Post` |
+| `channel.read` | `{channel, since_id?, limit?: 100}` | `{posts: [Post]}` |
+
+### Leases
+
+| Method | Params | Result |
+|---|---|---|
+| `lease.acquire` | `{resource, amount?, exclusive?: bool, reason, ttl_s?: 900, wait_s?: 0}` | `{granted: bool, lease?: Lease, holders?: [Lease]}`. For counted resources `amount` may be partially granted (`lease.amount` ≤ requested, ≥ 1); `min?` param sets the lowest acceptable amount. |
+| `lease.renew` | `{id, ttl_s?}` | `Lease` |
+| `lease.release` | `{id}` | `{}` |
+| `lease.status` | `{}` | `{resources: [Resource], leases: [Lease]}` |
+
+### Approvals, policy, config (user only unless noted)
+
+| Method | Params | Result |
+|---|---|---|
+| `approval.list` | `{}` | `{approvals: [Approval]}` |
+| `approval.decide` | `{id, decision: "allow"\|"block"\|"always"}` | `Approval` |
+| `master.set` | `{on: bool}` | `{}` |
+| `pause.set` | `{paused: bool}` | `{}` — paused: no new spawns, queued stays queued, running workers get aborted |
+| `config.get` | `{}` | `{config: Config (JSON form), toml: string}` |
+| `config.put` | `{toml}` | `{config}` — validates, writes the file, reloads |
+| `config.set` | `{path: "policy.master", value: any}` | `{config}` — dotted path into the JSON form |
+| `export` | `{since?: RFC3339, types?: [string]}` | streamed JSONL is CLI-only; RPC returns `{events: [Event]}` (max 10000) |
+
+## Server-sent events
+
+`GET /events?since=<seq>` — SSE stream; each message `event: <type>` and `data: <Event JSON>`.
+Replays events after `since`, then live. Heartbeat comment every 15 s.
+
+## Types
+
+```jsonc
+Agent    {id, kind: "attached"|"spawned", harness, model, role, cwd, pid, state, task_id, parent, name,
+          started_at, usage: {input_tokens, output_tokens, cost_usd}, turns}
+          // state: idle | working | waiting_user | waiting_peer | queued | exited
+Task     {id, title, body, state, role, agent_id, created_by, project_dir, worktree, chain: [agent ids],
+          outcome, result, created_at, updated_at, budget: {max_turns, max_tokens, max_minutes}}
+Post     {id, channel, author, text, ts}
+Event    {seq, ts, type, agent?, task?, to?, data: {...}}
+Lease    {id, resource, amount, exclusive, owner, reason, acquired_at, expires_at}
+Resource {name, kind: "counted"|"exclusive", total, used, reserved, holders: [Lease]}
+Approval {id, from, verb, target, role, class, task_id, summary, state: "pending"|"allowed"|"blocked"|"expired", created_at, decided_by}
+Guide    {enabled: bool, master: bool, guidance: string,
+          roles: [{name, description, when, profile, class, models: [string]}],
+          can: {delegate, create_task, message, ask_user}, // "allow"|"ask"|"deny" as a summary for this caller
+          leases_hint: string}
+```
+
+Event `type` values:
+`agent.registered`, `agent.state`, `agent.exited`, `agent.text`, `agent.tool`, `agent.usage`,
+`message`, `question`, `answer`, `task.created`, `task.updated`, `task.result`, `post`,
+`approval.requested`, `approval.decided`, `policy.denied`, `lease.granted`, `lease.released`,
+`lease.expired`, `config.changed`, `master.changed`, `pause.changed`.
+
+## MCP tools (mapping)
+
+The MCP shim (`agents-teams mcp`) and the pi extension expose these tools, each a thin call to the RPC above:
+
+| Tool | RPC |
+|---|---|
+| `at_guide` | `guide` |
+| `at_status` | `status` |
+| `at_delegate` | `delegate` |
+| `at_send` | `send` |
+| `at_inbox` | `inbox` |
+| `at_wait` | `wait` (timeout capped at 90 s) |
+| `at_ask` / `at_answer` | `ask` / `answer` |
+| `at_task_create` / `at_task_update` / `at_task_comment` / `at_task_claim` / `at_task_get` | `task.*` |
+| `at_post` | `post` |
+| `at_lease_acquire` / `at_lease_renew` / `at_lease_release` / `at_lease_status` | `lease.*` |
+| `at_abort` / `at_close` / `at_transcript` | `abort` / `close` / `transcript` |

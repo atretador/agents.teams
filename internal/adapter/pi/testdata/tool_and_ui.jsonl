@@ -1,0 +1,8 @@
+{"type":"response","command":"get_state","success":true,"data":{"sessionId":"abc123"}}
+{"type":"agent_start"}
+{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls -la"}}
+{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"total 48\nfoo"}]},"isError":false}
+{"type":"extension_ui_request","id":"u1","method":"select","title":"Allow?","options":["Allow","Block"]}
+{"type":"extension_ui_request","id":"u2","method":"notify","message":"hi"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"ALPHA"}],"usage":{"input":10,"output":2,"cacheRead":5,"cacheWrite":0,"cost":{"total":0.01}},"stopReason":"stop"}}
+{"type":"agent_end","messages":[]}

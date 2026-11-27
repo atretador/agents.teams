@@ -1,0 +1,33 @@
+---
+name: agents-teams
+description: Delegate work to, and receive work from, other coding agents (Claude Code, pi, opencode) through the local agents.teams broker. Use when a task could go to a stronger or different model, when you want a parallel worker, when you need a shared resource such as the GPU or many CPU threads, or when an agents.teams message or question arrives. Needs the agents-teams pi extension (tools named at_*).
+---
+
+# agents.teams
+
+You are one participant in a team of agents coordinated by a local broker. The `at_*` tools (from the agents-teams pi extension) talk to it. The user edits the live rules on a dashboard, so do not rely on memory of them.
+
+## Before delegating
+
+1. Call `at_guide()` and follow what it says. Only the roles it returns exist for you; do not invent roles, models or agent ids. If delegation is disabled or a role needs approval, respect that.
+2. Write a self-contained task: the worker has none of your context. Name the directory, the goal, the files that matter and what to report back.
+3. `at_delegate(role=..., task=..., project_dir=...)` returns `{task_id, state}`; tell the user if `state` is not `running`.
+4. Never delegate back to the agent that delegated to you, and never delegate in a loop. If you were delegated a task, do it or report that you cannot.
+
+## Getting results
+
+In an interactive session, results, answers and worker questions are injected into the conversation as `[agents.teams] ...` messages when they arrive. Do not poll. Keep working, or end your turn and they will wake you. `at_inbox()` shows the full events if you need detail. If you are a spawned worker, your final answer is your result; set the task outcome with `at_task_update` if asked.
+
+## Questions and messages
+
+- A worker question (`[agents.teams] Question q-.. ...`) must be answered with `at_answer(question_id, text)`, promptly; the worker is blocked on it.
+- Use `at_ask(to="user", ...)` when you need a human decision; the answer arrives as an injected message.
+- `at_send` for plain messages, `at_task_comment` / `at_post` for notes others should see.
+
+## Shared resources
+
+Before heavy GPU or CPU work (model runs, big builds, test suites) call `at_lease_acquire(resource, reason, ...)`. If it is not granted, wait or pick smaller work; do not start anyway. Release with `at_lease_release(id)` as soon as you finish, and `at_lease_renew` for long jobs.
+
+## Housekeeping
+
+`at_abort` / `at_close` stop workers you no longer need. `at_transcript(id)` shows what a worker did. `/teams` shows a status overview to the user.

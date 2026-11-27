@@ -1,0 +1,39 @@
+---
+name: agents-teams
+description: Delegate work to, and receive work from, other coding agents (Claude Code, pi, opencode) through the local agents.teams broker. Use when a task could go to a cheaper or local model through one of the roles at_guide grants you (e.g. exploration, research, running tests), when you need a shared resource such as the GPU or many CPU threads, or when an agents.teams message or question arrives. Needs the agents-teams MCP server (tools named at_*).
+---
+
+# agents.teams
+
+You are one participant in a team of agents coordinated by a local broker. The `at_*` tools (MCP server `agents-teams`) talk to it. The user edits the live rules on a dashboard, so do not rely on memory of them.
+
+## Before delegating
+
+1. Call `at_guide()` and follow what it says. Only the roles it returns exist for you; do not invent roles, models or agent ids. If it says delegation is disabled or a role needs approval, respect that.
+2. Write a self-contained task: the worker has none of your context. Name the directory, the goal, the files that matter and what to report back.
+3. `at_delegate(role=..., task=..., project_dir=...)`. It returns `{task_id, state}`: `queued`/`running` will run; `pending_approval` waits for the user; `backlog` was not allowed to run but is kept as a card; `denied` comes with a reason. Tell the user when it is not `queued`/`running`.
+4. Never delegate back to the agent that delegated to you, and never delegate in a loop. If you were delegated a task, do it yourself or report that you cannot.
+
+## Getting results
+
+Results arrive in your inbox; there is no push into a Claude session. Do other work, then wait in the background:
+
+```
+agents-teams wait --agent <your id> --timeout 600
+```
+
+Run it as a background Bash command (`run_in_background: true`). It exits when something reaches your inbox, and you get notified. Then call `at_inbox()` and act on what is there. Your id is in `at_status()` / `at_guide()` output. Re-start the background wait after each wakeup while work is outstanding. Use `at_wait` only for short blocking waits (it caps at 90 s).
+
+## Questions and messages
+
+- A `question` event in your inbox must be answered with `at_answer(question_id, text)`, promptly; the worker is blocked on it.
+- Use `at_ask(to="user", ...)` when you need a human decision; the answer comes back through the inbox.
+- `at_send` for plain messages, `at_task_comment` / `at_post` for notes others should see.
+
+## Shared resources
+
+Before heavy GPU or CPU work (model runs, big builds, test suites) call `at_lease_acquire(resource, reason, ...)`. If it is not granted, wait or pick smaller work; do not start anyway. Release with `at_lease_release(id)` as soon as you finish, and `at_lease_renew` for long jobs. Leases expire on their own, but do not rely on that.
+
+## Housekeeping
+
+`at_abort` / `at_close` stop workers you no longer need. `at_transcript(id)` shows what a worker did. `at_task_*` manage board cards.

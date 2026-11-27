@@ -1,0 +1,12 @@
+[Unit]
+Description=agents.teams broker (delegation between Claude Code, pi and opencode)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agents-teams serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
