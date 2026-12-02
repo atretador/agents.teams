@@ -113,7 +113,7 @@ export function leases(root) {
       h('tbody', null, res.map(r => {
         const used = r.used ?? 0, free = Math.max(0, r.total - used - (r.reserved || 0));
         const held = state.leases.filter(l => l.resource === r.name);
-        return h('tr', null, h('td', { class: 'mono' }, r.name), h('td', null, r.kind), h('td', null, used), h('td', null, r.reserved || 0),
+        return h('tr', null, h('td', { class: 'mono' }, r.name), h('td', null, r.kind === 'switched' ? (r.used ? 'switched: ' + r.key : 'switched: idle') : r.kind), h('td', null, used), h('td', null, r.reserved || 0),
           h('td', null, r.total), h('td', { style: { color: free ? 'var(--done)' : 'var(--needs)' } }, free), h('td', { class: 'dim' }, held.map(l => l.owner).join(', ') || '-'));
       })))) : h('div', { class: 'empty' }, 'No resources yet. Add GPU or CPU resources under Settings, Limits & resources.'),
     h('h2', null, 'Active leases'),
@@ -129,4 +129,4 @@ export function leases(root) {
           await act('lease.release', { id: l.id }, 'Released'); await load.leases(); changed();
         } }, 'Release'))))))) : h('div', { class: 'empty' }, 'No leases held. Agents take one before heavy GPU or CPU work.'));
 }
-const expires = ts => { const s = (Date.parse(ts) - Date.now()) / 1000; return s > 0 ? 'in ' + dur(s) : 'expired'; };
+const expires = ts => { const s = (Date.parse(ts) - Date.now()) / 1000; return s > 3e7 ? 'while in use' : s > 0 ? 'in ' + dur(s) : 'expired'; };

@@ -33,8 +33,10 @@ type agentRT struct {
 	lastHops    int // hop count of the last agent→agent message this agent received
 	busy        bool
 	lastActive  time.Time
-	pendingIn   int // messages queued while busy: each runs as its own turn after the current one
+	pendingIn   int               // messages queued while busy: each runs as its own turn after the current one
 	workerQs    map[string]string // our question id -> worker question id
+	modelEntry  string            // registry name or "harness:model" this agent runs on
+	modelLeases []string          // leases held for its model's capacity (see capacity.go)
 }
 
 func pidAlive(pid int) bool {
@@ -81,8 +83,8 @@ func (b *Broker) Register(p RegisterParams) (string, error) {
 	defer b.mu.Unlock()
 	for _, a := range b.agents {
 		if a.Kind == "attached" && a.State != "exited" && p.Pid > 0 && a.Pid == p.Pid && a.Harness == p.Harness {
-			if p.Model != "" {
-				a.Model = p.Model
+			if p.Model != "" && p.Model != a.Model {
+				b.setModelLocked(a, p.Model)
 			}
 			return a.ID, nil
 		}
@@ -90,11 +92,13 @@ func (b *Broker) Register(p RegisterParams) (string, error) {
 	id := b.nextID(p.Harness)
 	a := &agentRT{Agent: model.Agent{ID: id, Kind: "attached", Harness: p.Harness, Model: p.Model, Cwd: p.Cwd, Pid: p.Pid,
 		Name: p.Name, State: "idle", StartedAt: time.Now()}, lastActive: time.Now()}
-	a.Class = b.classOf(p.Harness + ":" + p.Model)
+	a.modelEntry = p.Harness + ":" + p.Model
+	a.Class = b.classOf(a.modelEntry)
 	a.inboxCursor = b.seq
 	b.agents[id] = a
 	b.saveAgent(a)
 	b.emit("agent.registered", id, "", "", a.Agent)
+	b.syncModelLeasesLocked(a)
 	return id, nil
 }
 
@@ -117,9 +121,16 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 		close(a.outbox)
 		a.outbox = nil
 	}
+	held := map[string]bool{}
+	for _, id := range a.modelLeases {
+		held[id] = true
+	}
+	a.modelLeases = nil
 	for _, l := range b.leases.ReleaseOwner(a.ID) {
 		b.emit("lease.released", a.ID, "", "", l)
-		b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
+		if !held[l.ID] { // model capacity comes and goes with every worker: not worth an #ops post
+			b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
+		}
 	}
 	if t := b.tasks[a.TaskID]; t != nil && t.State != model.TaskDone && t.State != model.TaskBacklog {
 		b.finishTaskLocked(t, "failed", "worker exited: "+note)
@@ -145,6 +156,7 @@ func (b *Broker) setStateLocked(a *agentRT, state string) {
 	}
 	a.State = state
 	b.emit("agent.state", a.ID, a.TaskID, "", map[string]string{"state": state})
+	b.syncModelLeasesLocked(a)
 }
 
 // ---- spawning workers ----
@@ -154,24 +166,45 @@ func (b *Broker) setStateLocked(a *agentRT, state string) {
 func (b *Broker) startWorker(taskID string) {
 	b.mu.Lock()
 	t := b.tasks[taskID]
+	res, hasRes := b.reserved[taskID]
+	delete(b.reserved, taskID)
 	if t == nil || t.State != model.TaskWorking || t.AgentID != "" {
+		b.releaseLeasesLocked(res.leases)
 		b.mu.Unlock()
 		return
 	}
 	cands := append([]string(nil), t.Candidates...)
+	if hasRes {
+		// start with the model whose capacity was reserved; earlier ones had no room
+		for i, c := range cands {
+			if c == res.entry {
+				cands = cands[i:]
+				break
+			}
+		}
+	}
 	role := b.cfg.Roles[t.Role]
 	b.mu.Unlock()
 
 	var lastErr error
-	for _, cand := range cands {
+	for i, cand := range cands {
 		b.mu.Lock()
-		if !b.classHasRoomLocked(b.classOf(cand)) {
-			b.mu.Unlock()
-			continue
+		var leases []string
+		if i == 0 && hasRes && cand == res.entry {
+			leases = res.leases
+		} else {
+			ids, why := b.reserveLocked(cand, "task:"+t.ID, fmt.Sprintf("worker for %s (%s on %s)", t.ID, firstNonEmpty(t.Role, "task"), cand))
+			if why != "" {
+				b.mu.Unlock()
+				continue
+			}
+			leases = ids
 		}
-		harness, mdl := policy.SplitModel(cand)
+		ref := b.refOf(cand)
+		harness, mdl := policy.SplitModel(ref)
 		ad := b.opts.Adapters[harness]
 		if ad == nil {
+			b.releaseLeasesLocked(leases)
 			b.mu.Unlock()
 			lastErr = fmt.Errorf("no adapter for %s", harness)
 			continue
@@ -179,10 +212,11 @@ func (b *Broker) startWorker(taskID string) {
 		id := b.nextID(harness)
 		a := &agentRT{Agent: model.Agent{ID: id, Kind: "spawned", Harness: harness, Model: mdl, Class: b.classOf(cand), Role: t.Role,
 			Cwd: t.ProjectDir, State: "working", TaskID: t.ID, Parent: t.CreatedBy, StartedAt: time.Now()},
-			lastActive: time.Now(), busy: true, workerQs: map[string]string{}}
+			lastActive: time.Now(), busy: true, workerQs: map[string]string{}, modelEntry: cand, modelLeases: leases}
+		b.leases.Reown(leases, id) // from now on they go when the agent goes
 		a.inboxCursor = b.seq
 		b.agents[id] = a
-		t.AgentID, t.Model = id, cand
+		t.AgentID, t.Model = id, ref
 		if t.StartedAt.IsZero() {
 			t.StartedAt = time.Now()
 		}
@@ -413,6 +447,9 @@ func (b *Broker) finishTaskLocked(t *model.Task, outcome, note string) {
 		t.Note = note
 	}
 	b.saveTask(t)
+	if a := b.agents[t.AgentID]; a != nil && a.Kind == "spawned" && a.TaskID == t.ID {
+		b.syncModelLeasesLocked(a) // a finished worker idles without holding its model's capacity
+	}
 	data := map[string]any{"task_id": t.ID, "title": t.Title, "agent": t.AgentID, "role": t.Role, "outcome": outcome, "result": t.Result, "note": t.Note}
 	b.emit("task.result", t.AgentID, t.ID, t.CreatedBy, data)
 	b.pushToAgentLocked(t.CreatedBy, fmt.Sprintf("[agents.teams] task %s (%s on %s) %s.%s\n\n%s", t.ID, t.Role, t.AgentID, outcome,
@@ -458,61 +495,6 @@ func (b *Broker) pushToAgentLocked(id, text string, mode adapter.Mode) bool {
 	default:
 		return false
 	}
-}
-
-// ---- classes and capacity ----
-
-func (b *Broker) classOf(harnessModel string) string {
-	h, m := policy.SplitModel(harnessModel)
-	if h == "claude" {
-		return "claude"
-	}
-	prov, _, _ := strings.Cut(m, "/")
-	if c, ok := b.cfg.Classes[prov]; ok && c != "" {
-		return c
-	}
-	if p, ok := b.providers[prov]; ok {
-		return p.Class
-	}
-	return "cloud"
-}
-
-func (b *Broker) runningInClassLocked(class string) int {
-	n := 0
-	for _, a := range b.agents {
-		if a.Kind == "spawned" && a.State != "exited" && a.Class == class {
-			n++
-		}
-	}
-	return n
-}
-
-func (b *Broker) spawnedLocked() int {
-	n := 0
-	for _, a := range b.agents {
-		if a.Kind == "spawned" && a.State != "exited" {
-			n++
-		}
-	}
-	return n
-}
-
-func (b *Broker) classHasRoomLocked(class string) bool {
-	if b.cfg.Limits.MaxSpawned > 0 && b.spawnedLocked() >= b.cfg.Limits.MaxSpawned {
-		return false
-	}
-	if lim, ok := b.cfg.Limits.Class[class]; ok && lim >= 0 && b.runningInClassLocked(class) >= lim {
-		return false
-	}
-	if class == "local" {
-		// a whole-GPU lease blocks local inference workers
-		for name, r := range b.cfg.Resources {
-			if r.Kind == "exclusive" && strings.HasPrefix(name, "gpu") && b.leases.HeldByOther(name, "") {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // discoverProviders reads pi's models.json to learn which providers are local.

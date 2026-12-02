@@ -100,6 +100,8 @@ type Lease struct {
 	Exclusive  bool      `json:"exclusive"`
 	Owner      string    `json:"owner"`
 	Reason     string    `json:"reason"`
+	Key        string    `json:"key,omitempty"`   // switched resources: the model this lease uses
+	Slots      int       `json:"slots,omitempty"` // switched resources: how many leases that model allows at once
 	AcquiredAt time.Time `json:"acquired_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
@@ -112,6 +114,7 @@ type Resource struct {
 	Reserved int     `json:"reserved"`
 	Unit     string  `json:"unit,omitempty"`
 	Note     string  `json:"note,omitempty"`
+	Key      string  `json:"key,omitempty"` // switched: the model being served now (empty = idle)
 	Holders  []Lease `json:"holders"`
 }
 
@@ -151,7 +154,9 @@ type GuideRole struct {
 	Profile     string   `json:"profile"`
 	Class       string   `json:"class"`
 	Models      []string `json:"models"`
-	Action      string   `json:"action"` // allow | ask | deny (for this caller, first allowed model)
+	Action      string   `json:"action"`                // allow | ask | deny (for this caller, first allowed model)
+	Available   bool     `json:"available"`             // a delegation now would start at once
+	BusyReason  string   `json:"busy_reason,omitempty"` // why not, when it would not
 }
 
 type Guide struct {
@@ -164,4 +169,5 @@ type Guide struct {
 	Can        map[string]string `json:"can"`
 	LeasesHint string            `json:"leases_hint"`
 	HowToWait  string            `json:"how_to_wait,omitempty"`
+	WhenFull   string            `json:"when_full"` // what your delegation gets when no model has room: reject (state busy) | queue
 }

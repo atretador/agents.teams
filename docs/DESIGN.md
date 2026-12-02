@@ -151,8 +151,11 @@ action = "deny"
   action = "deny"
   fallback = "create_task"   # the work becomes an unassigned card in Backlog instead of being lost
   ```
-- An `allow` over its limit queues the delegation (shown on the board) instead
-  of failing it.
+- An `allow` that finds no capacity (section 8c) or is over a rule's
+  `max_concurrent` / `max_per_hour` is answered `busy` for agents (nothing is
+  created, the reason names who holds the capacity), or queued on the board if
+  `limits.when_full = "queue"` or the call passes `queue = true`. The user's
+  delegations always queue.
 - An `ask` sends a desktop notification
   (`notify-send -A allow=Allow -A block=Block -A always=Always -A edit=Edit`)
   and, if the user has marked themselves away, an agents.away push. **Always**
@@ -259,8 +262,83 @@ roles = ["explorer"]
   `worker`, `reviewer`, `context-builder`, `researcher`, `oracle`, `delegate`)
   from `~/.pi/agent/settings.json`, mapping `scout` to `explorer` and `worker`
   to `implementer`.
-- Local inference servers usually share one GPU, so the `local` class has one
-  shared cap by default.
+- Local inference servers usually share one GPU, so the default `local`
+  provider has a limit of 1 shared by its models (section 8c).
+
+## 8c. Model registry and capacity
+
+Capacity belongs to the model and its server, not to a role or a harness. So the
+registry is keyed by `provider:model`; each model says how many requests it takes
+at once and which harnesses can run it, under which name. Roles list registry
+models with priorities.
+
+```toml
+[harnesses]                      # tried in this order when a model is on several
+pi       = { priority = 0 }
+opencode = { priority = 1 }
+claude   = { priority = 2, disabled = true }   # never start workers on it
+
+[providers.unswarm]
+type = "local"                   # local | cloud; the default for its models
+one_at_a_time = true             # serves one model at a time; others wait until it is idle
+limit = 0                        # requests at once across all its models; 0 = none
+blocked_by = ["gpu"]             # an exclusive lease on these pauses it
+
+[models."unswarm:qwen3.6-35b-a3b-iq4nl-mtp"]
+limit = 3                        # requests of this model at once; 0 = unlimited
+harness = { pi = "unswarm/qwen3.6-35b-a3b-iq4nl-mtp", opencode = "unswarm/qwen3.6-35b-a3b-iq4nl-mtp" }
+
+[models."opencode:deepseek-v4.1-flash-free"]
+type = "cloud"
+harness = { opencode = "opencode/deepseek-v4.1-flash-free" }
+
+[[roles.explorer.models]]
+model = "unswarm:qwen3.6-35b-a3b-iq4nl-mtp"
+priority = 0                     # lower first; ties keep list order
+[[roles.explorer.models]]
+model = "opencode:deepseek-v4.1-flash-free"
+priority = 1
+# harness = "opencode"           # optional: pin one harness instead of the harness order
+
+[limits]
+when_full = "reject"             # agents get "busy" when nothing has room; "queue" queues them
+max_spawned = 8                  # live worker processes
+class = { claude = 2 }           # optional extra cap on busy workers per class
+```
+
+- **Order of attempts.** A role expands into (model, harness) pairs: models by
+  priority, and each model on its harnesses by harness priority, skipping
+  harnesses that are not installed (binary not on PATH) or are disabled. The
+  first pair with room runs. With one harness installed there is nothing to
+  order; a role whose models are on no usable harness is unavailable.
+- **Fill local first.** Give the local model priority 0 and the cloud one 1:
+  workers go local until the local model (or its provider) is full, then spill
+  to cloud. A role with only the local model is `busy` while it is full, and
+  `at_guide` shows it `available: false` to every harness, because the count is
+  per model, not per harness.
+- **Limits are leases.** A busy worker holds `model:<key>` (its limit),
+  `provider:<name>` (the provider limit) and, for a one-at-a-time provider, a
+  place on `provider:<name>:serving` tagged with the model. That resource grants
+  while every holder has the same model and fewer than its limit hold it, so a
+  different model is told "busy with …" until the provider is idle. The lease
+  bars and `at_lease_status` show all of them; scripts can take the whole
+  provider with an exclusive `at_lease_acquire`.
+- **Decide and reserve together.** `at_delegate` reserves the first pair with
+  room under the broker lock: a caller told `running` has its place; two callers
+  racing for the last place get one `running` and one `busy`.
+- **Busy means a turn in flight or an open task.** A worker whose task is done
+  idles until `idle_timeout` without holding capacity.
+- **Your own sessions** count while they run a turn (`attached` on the model:
+  never | working | always). A session is matched to a model by the name its
+  harness uses. The pi extension reports turns; Claude Code and opencode
+  sessions are not counted. Their place is taken even over the limit, so new
+  delegations are turned away until it drains.
+- **Class for policy:** the model's type (or its provider's), or `claude` for
+  anything run through the claude harness, so Claude workers still ask.
+- **Raw refs.** A role entry `"pi:local/x"` (the old string form) still works,
+  with no limits.
+- **Advanced:** `uses = { "gpu.vram" = 14 }` on a model holds counted resources
+  per request (TOML only).
 
 ## 8b. Retention
 

@@ -417,3 +417,13 @@ func inputDetail(raw json.RawMessage) string {
 	}
 	return adapterutil.Detail(string(raw))
 }
+
+// Available reports whether the claude binary is on PATH.
+func (a *Adapter) Available() bool {
+	bin := a.Bin
+	if bin == "" {
+		bin = "claude"
+	}
+	_, err := exec.LookPath(bin)
+	return err == nil
+}

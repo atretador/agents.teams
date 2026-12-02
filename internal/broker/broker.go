@@ -64,9 +64,11 @@ type Broker struct {
 	approvals map[string]*approvalRT
 	questions map[string]*model.Question
 	leases    *lease.Manager
-	ruleHist  map[int][]time.Time // rule index -> delegate times (max_per_hour)
+	ruleHist  map[int][]time.Time    // rule index -> delegate times (max_per_hour)
+	reserved  map[string]reservation // task id -> capacity reserved for its worker, until it starts
 	paused    bool
 	providers map[string]config.ProvInfo
+	installed map[string]bool // harness -> it can start workers here
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -83,13 +85,18 @@ func New(o Options) (*Broker, error) {
 		opts: o, log: o.Logger, st: o.Store, cfg: o.Config, cfgRaw: o.ConfigRaw,
 		changed: make(chan struct{}), subs: map[chan model.Event]struct{}{},
 		agents: map[string]*agentRT{}, tasks: map[string]*model.Task{}, approvals: map[string]*approvalRT{},
-		questions: map[string]*model.Question{}, ruleHist: map[int][]time.Time{},
-		leases: lease.New(o.Config.Resources), ctx: ctx, cancel: cancel,
+		questions: map[string]*model.Question{}, ruleHist: map[int][]time.Time{}, reserved: map[string]reservation{},
+		leases: lease.New(o.Config.LeaseResources()), ctx: ctx, cancel: cancel,
 	}
 	if fi, err := os.Stat(config.Path()); err == nil {
 		b.cfgMod = fi.ModTime()
 	}
 	b.providers = discoverProviders()
+	b.installed = map[string]bool{}
+	for h, ad := range o.Adapters {
+		av, ok := ad.(adapter.Availabler)
+		b.installed[h] = !ok || av.Available()
+	}
 	b.seq = b.st.LastSeq()
 	b.paused = b.st.GetMeta("paused") == "true"
 	if err := b.load(); err != nil {

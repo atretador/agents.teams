@@ -47,11 +47,20 @@ run). Edit it with `agents-teams config edit`, on the dashboard, or with
 `agents-teams config set <path> <json>`. The broker reloads it live. Data
 lives in `~/.local/share/agents-teams/`.
 
-The default role chains name placeholder local models (`pi:local/fast-model`,
-`pi:local/large-model`). Point them at the pi providers and models you actually
-run, under Settings → Roles or in `[roles.*]`. The default resources are
-`cpu.threads` (this machine's thread count) and one exclusive `gpu`. To track
-VRAM too, add a counted resource with your card's size:
+Models live in a registry keyed `provider:model` (Settings → Models, or
+`[providers.*]` / `[models.*]`). Each model has a type (local or cloud), a limit
+on requests at once, and the harnesses that can run it with the name each uses
+for it. A provider can have a total limit and can serve one model at a time
+(model-swapping servers). Roles list models by priority; a model on several
+harnesses runs on the first by harness priority among those installed. When
+nothing in a role has room, an agent that delegates gets `busy` and does the
+work itself; your own delegations queue. The defaults under provider `local` are
+placeholders: replace them with your own. See
+[DESIGN §8c](docs/DESIGN.md#8c-model-registry-and-capacity).
+
+The other default resources are `cpu.threads` (this machine's thread count) and
+one exclusive `gpu`, which pauses local models while held. To track VRAM too,
+add a counted resource with your card's size (a model can then `uses` some):
 
 ```toml
 [resources."gpu.vram"]

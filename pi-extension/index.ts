@@ -126,13 +126,14 @@ const TOOLS: ToolSpec[] = [
 		label: "Delegate",
 		method: "delegate",
 		description:
-			"agents.teams: hand a task to another agent. Give exactly one of `role` (a role from at_guide) or `to` (a live agent id). Returns {task_id, state, agent_id?}; state may be running, queued, pending_approval, backlog or denied. The result arrives later in your inbox as a task.result event. Do not delegate back to the agent that delegated to you.",
+			"agents.teams: hand a task to another agent. Give exactly one of `role` (a role from at_guide) or `to` (a live agent id). Returns {task_id, state, agent_id?, reason?}; state may be running, queued (waits for capacity), pending_approval, backlog, busy (no model for the role has capacity right now and nothing was created: do the work yourself or try later) or denied. The result arrives later in your inbox as a task.result event. Do not delegate back to the agent that delegated to you.",
 		parameters: Type.Object({
 			task: S("Self-contained task description for the worker (it has none of your context)."),
 			role: OS("Role name granted to you (see at_guide). Exclusive with `to`."),
 			to: OS("Live agent id to hand the task to. Exclusive with `role`."),
 			title: OS("Short card title."),
 			project_dir: OS("Absolute project directory the worker should operate in."),
+			queue: opt(Type.Boolean({ description: "When nothing has capacity: true waits in the queue, false returns busy. Default: when_full from at_guide." })),
 		}),
 	},
 	{
@@ -505,6 +506,28 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		connected = false;
+	});
+
+	// Tell the broker when this session runs a turn and which model it uses, so a local
+	// model's capacity (llama-server slots) counts this session while it works.
+	let working = false;
+	function activity(model?: string) {
+		if (!attached || !connected || !agentId) return;
+		rpc("activity", { state: working ? "working" : "idle", model }, agentId, { timeoutMs: 2000 }).catch(() => {
+			/* best effort */
+		});
+	}
+	pi.on("agent_start", async (_event, ctx) => {
+		working = true;
+		activity(modelId(ctx));
+	});
+	pi.on("agent_end", async (_event, ctx) => {
+		working = false;
+		activity(modelId(ctx));
+	});
+	pi.on("model_select", async (event) => {
+		const m: any = event.model;
+		activity(m ? (m.provider ? `${m.provider}/${m.id}` : m.id) : undefined);
 	});
 
 	pi.registerCommand("teams", {

@@ -5,7 +5,7 @@ let draft = null, base = '', tab = 'grants', error = '', root = null, body = nul
 const PROFILES = ['read-only', 'read-web', 'shell', 'edit-worktree', 'full'];
 const CLASSES = ['local', 'cloud', 'claude'];
 const VERBS = ['delegate', 'create_task', 'message', 'ask_user'];
-const SAVE_PATHS = ['policy.ask_timeout', 'policy.max_depth', 'policy.max_hops', 'policy.rules', 'classes', 'limits', 'roles', 'grants',
+const SAVE_PATHS = ['policy.ask_timeout', 'policy.max_depth', 'policy.max_hops', 'policy.rules', 'classes', 'limits', 'harnesses', 'providers', 'models', 'roles', 'grants',
   'guidance', 'resources', 'retention', 'notify', 'workers'];
 const get = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
 
@@ -14,7 +14,20 @@ function normalize(c) {
   for (const g of Object.values(o.grants || {})) for (const [k, v] of Object.entries(g.when || {})) if (!v) delete g.when[k];
   for (const g of Object.values(o.grants || {})) { g.roles ||= []; }
   for (const r of o.policy?.rules || []) for (const k of ['max_concurrent', 'max_per_hour']) if (!r[k]) delete r[k];
-  for (const r of Object.values(o.roles || {})) r.models = (r.models || []).map(s => s.trim()).filter(Boolean);
+  for (const r of Object.values(o.roles || {})) r.models = (r.models || []).map(x => typeof x === 'string' ? { model: x } : { ...x })
+    .map(x => { x.model = (x.model || '').trim(); x.priority = x.priority || 0; if (!x.harness) delete x.harness; return x; }).filter(x => x.model);
+  for (const m of Object.values(o.models || {})) {
+    for (const k of ['type', 'attached', 'note']) if (!m[k]) delete m[k];
+    if (!m.limit) delete m.limit;
+    m.harness = Object.fromEntries(Object.entries(m.harness || {}).filter(([, v]) => v && v.trim()));
+    if (!m.uses || !Object.keys(m.uses).length) delete m.uses;
+  }
+  for (const p of Object.values(o.providers || {})) {
+    for (const k of ['type', 'note']) if (!p[k]) delete p[k];
+    if (!p.limit) delete p.limit;
+    if (!p.one_at_a_time) delete p.one_at_a_time;
+    if (!p.blocked_by?.length) delete p.blocked_by;
+  }
   return o;
 }
 // canonical string for comparisons: ignores null / empty / zero so UI defaults don't count as edits
@@ -30,7 +43,7 @@ export function settings(r, same) {
   else if (!dirty() && canon(normalize(state.config)) !== base) { reset(); same = false; }
   if (same && body && root.contains(body)) { updateBar(); return; }
   clear(r,
-    h('div', { class: 'tabs' }, [['grants', 'Grants'], ['policy', 'Policy rules'], ['roles', 'Roles'], ['limits', 'Limits & resources'], ['guidance', 'Guidance'], ['raw', 'Raw TOML']]
+    h('div', { class: 'tabs' }, [['grants', 'Grants'], ['policy', 'Policy rules'], ['roles', 'Roles'], ['models', 'Models'], ['limits', 'Limits & resources'], ['guidance', 'Guidance'], ['raw', 'Raw TOML']]
       .map(([k, l]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { tab = k; error = ''; render(); } }, l))),
     body = h('div'),
     bar = h('div', { class: 'savebar' }));
@@ -39,8 +52,8 @@ export function settings(r, same) {
 
 function render() {
   if (!root) return;
-  root.querySelectorAll('.tabs button').forEach((b, i) => b.classList.toggle('on', ['grants', 'policy', 'roles', 'limits', 'guidance', 'raw'][i] === tab));
-  const views = { grants, policy, roles, limits, guidance, raw };
+  root.querySelectorAll('.tabs button').forEach((b, i) => b.classList.toggle('on', ['grants', 'policy', 'roles', 'models', 'limits', 'guidance', 'raw'][i] === tab));
+  const views = { grants, policy, roles, models, limits, guidance, raw };
   const sc = root.scrollTop;
   clear(body, views[tab]());
   updateBar();
@@ -207,7 +220,7 @@ function roles() {
   const r = draft.roles[selRole];
   const addRole = () => {
     let n = 'new-role', i = 2; while (draft.roles[n]) n = 'new-role-' + i++;
-    draft.roles[n] = { description: '', profile: 'read-only', models: ['opencode:opencode/deepseek-v4.1-flash-free'], guidance: '', budget: {} };
+    draft.roles[n] = { description: '', profile: 'read-only', models: Object.keys(draft.models || {}).slice(0, 1).map(m => ({ model: m, priority: 0 })), guidance: '', budget: {} };
     selRole = n; render();
   };
   let editor = h('div', { class: 'empty' }, 'No roles yet. Create the first one.');
@@ -215,7 +228,7 @@ function roles() {
     r.budget ||= {};
     const color = roleColor(selRole);
     const nameIn = h('input', { type: 'text', value: selRole, style: { maxWidth: '260px' }, onchange: e => { if (renameRole(selRole, e.target.value)) render(); else e.target.value = selRole; } });
-    const models = h('textarea', { rows: Math.max(2, (r.models || []).length), value: (r.models || []).join('\n'), oninput: e => { r.models = e.target.value.split('\n'); bump(); } });
+    const models = roleModels(r);
     const swatches = h('div', { class: 'swatches' }, PALETTE.map(c => h('button', { class: 'sw' + (c.toLowerCase() === color.toLowerCase() ? ' on' : ''), style: `--c:${c}`, title: c, 'aria-label': 'Colour ' + c,
         onclick: () => { r.color = c; render(); } })),
       h('input', { type: 'color', value: /^#[0-9a-f]{6}$/i.test(color) ? color : '#8c9bff', title: 'Custom colour', onchange: e => { r.color = e.target.value; render(); } }));
@@ -230,7 +243,7 @@ function roles() {
       field('When to use', area(r, 'description', 2), 'Shown to the agents that can delegate to this role'),
       field('Prompt', area(r, 'guidance', 5), 'Added to the worker\'s system prompt'),
       field('Access', sel(r, 'profile', PROFILES), 'What tools the worker may use'),
-      field('Models', models, 'One per line as harness:model, tried in order. For example pi:local/fast-model or opencode:opencode/deepseek-v4.1-flash-free'),
+      field('Models', models, 'Lower priority is tried first; when a model is full the next one is used. Each model runs on the first of its harnesses by harness priority (Models tab), unless you pin one.'),
       field('Budget', h('div', { class: 'row' }, lf('Turns', num(r.budget, 'max_turns', { style: { width: '84px' } })), lf('Minutes', num(r.budget, 'max_minutes', { style: { width: '84px' } })), lf('Tokens', num(r.budget, 'max_tokens', { style: { width: '110px' } })))));
   }
   return h('div', null,
@@ -240,6 +253,125 @@ function roles() {
         h('span', { class: 'rc-meta' }, h('span', { class: 'tag' }, draft.roles[n].profile), h('span', { class: 'sub' }, ((m) => m + (m === 1 ? ' model' : ' models'))((draft.roles[n].models || []).filter(Boolean).length))))),
       h('button', { class: 'rolecard newcard', onclick: addRole }, icon('plus', 18), h('span', { class: 'rc-name' }, 'New role'))),
     editor);
+}
+
+// ---- model registry -----------------------------------------------------
+const HARNESSES = ['pi', 'opencode', 'claude'];
+const installed = h => !state.config?.installed || !!state.config.installed[h];
+const harnessCfg = () => { const hs = draft.harnesses ||= {}; HARNESSES.forEach((x, i) => { hs[x] ||= { priority: i }; }); return hs; };
+function harnessOrder(all = false) {
+  const hs = harnessCfg();
+  return HARNESSES.filter(x => all || (!hs[x].disabled && installed(x)))
+    .sort((a, b) => (hs[a].priority - hs[b].priority) || (HARNESSES.indexOf(a) - HARNESSES.indexOf(b)));
+}
+// harness columns: installed ones, plus any a model already uses
+const harnessCols = () => harnessOrder(true).filter(x => installed(x) || Object.values(draft.models || {}).some(m => m.harness?.[x]));
+const resOf = n => state.resources?.find(r => r.name === n);
+const rolesUsing = key => Object.entries(draft.roles || {}).filter(([, r]) => (r.models || []).some(x => (x.model ?? x) === key)).map(([n]) => n);
+const usage = (res, total) => res ? h('span', { class: 'tag' + (res.used >= (total || res.total) ? ' warn' : '') }, `${res.used}/${total || res.total}`) : null;
+
+function harnessPanel() {
+  const hs = harnessCfg(), order = harnessOrder(true);
+  const move = (x, d) => { const o = harnessOrder(true), i = o.indexOf(x), j = i + d; if (j < 0 || j >= o.length) return; [o[i], o[j]] = [o[j], o[i]]; o.forEach((y, k) => { hs[y].priority = k; }); render(); };
+  return h('div', { class: 'panel' },
+    h('div', { class: 'row sp' }, h('b', null, 'Harnesses'), h('span', { class: 'sub' }, 'Tried in this order when a model is on more than one. Not installed or switched off = never used.')),
+    h('div', { class: 'harnessrow' }, order.map((x, i) => h('div', { class: 'harness' + (hs[x].disabled || !installed(x) ? ' off' : '') },
+      h('span', { class: 'hn' }, `${i + 1}. ${x}`),
+      installed(x) ? null : h('span', { class: 'tag warn' }, 'not installed'),
+      h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !hs[x].disabled, onchange: e => { hs[x].disabled = !e.target.checked; render(); } }), 'on'),
+      h('span', { class: 'row' }, btn('↑', () => move(x, -1)), btn('↓', () => move(x, 1)))))));
+}
+
+function modelRow(key, m, cols) {
+  const name = key.slice(key.indexOf(':') + 1), prov = key.slice(0, key.indexOf(':'));
+  m.harness ||= {};
+  const cell = x => {
+    const on = !!m.harness[x];
+    const nameIn = h('input', { type: 'text', value: m.harness[x] || '', placeholder: `${prov}/${name}`, disabled: !on, style: { width: '170px' },
+      oninput: e => { m.harness[x] = e.target.value; bump(); } });
+    return h('td', null, h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } },
+      h('input', { type: 'checkbox', checked: on, title: `${x} can run it`, onchange: e => { if (e.target.checked) m.harness[x] = `${prov}/${name}`; else delete m.harness[x]; render(); } }), nameIn));
+  };
+  const used = rolesUsing(key);
+  return h('tr', null,
+    h('td', { class: 'mono' }, name),
+    h('td', null, selL(m, 'type', [['', 'provider\'s'], ['local', 'local'], ['cloud', 'cloud']])),
+    h('td', null, num(m, 'limit', { style: { width: '64px' }, placeholder: '∞' })),
+    cols.map(cell),
+    h('td', null, usage(resOf('model:' + key)) || h('span', { class: 'dim' }, m.limit ? '0/' + m.limit : '—')),
+    h('td', { class: 'dim' }, used.join(', ') || '—'),
+    h('td', null, btn('✕', () => {
+      if (used.length && !confirm(`${key} is used by ${used.join(', ')}. Delete it anyway? Those roles will need another model.`)) return;
+      delete draft.models[key]; render();
+    }, 'danger')));
+}
+
+function providerCard(p, keys, cols) {
+  const pv = (draft.providers ||= {})[p] ||= {};
+  const addIn = h('input', { type: 'text', placeholder: 'model name, e.g. qwen3.6-35b', style: { width: '240px' } });
+  const sw = resOf('provider:' + p + ':serving'), pool = resOf('provider:' + p);
+  const status = [pool && h('span', null, 'total ', usage(pool)), pv.one_at_a_time && sw && h('span', { class: 'tag' + (sw.used ? ' accent' : '') }, sw.used ? 'serving ' + sw.key : 'idle')].filter(Boolean);
+  return h('div', { class: 'panel provcard' },
+    h('div', { class: 'row sp' },
+      h('div', { class: 'row' }, h('b', { class: 'mono pname' }, p), ...status),
+      btn('Delete provider', () => {
+        const used = keys.flatMap(rolesUsing);
+        if (!confirm(`Delete provider ${p} and its ${keys.length} model(s)?` + (used.length ? ` Roles using them: ${[...new Set(used)].join(', ')}.` : ''))) return;
+        keys.forEach(k => delete draft.models[k]); delete draft.providers[p]; render();
+      }, 'danger')),
+    h('div', { class: 'row', style: { margin: '8px 0 10px' } },
+      lf('Type', selL(pv, 'type', [['', '—'], ['local', 'local'], ['cloud', 'cloud']])),
+      lf('Limit', num(pv, 'limit', { style: { width: '64px' }, placeholder: '∞' }), 'requests at once, all models'),
+      h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!pv.one_at_a_time, onchange: e => { pv.one_at_a_time = e.target.checked; bump(); } }), 'serves one model at a time'),
+      lf('Paused by', h('input', { type: 'text', value: (pv.blocked_by || []).join(', '), placeholder: 'none', style: { width: '90px' },
+        oninput: e => { pv.blocked_by = e.target.value.split(',').map(x => x.trim()).filter(Boolean); bump(); } }), 'exclusive leases, e.g. gpu')),
+    keys.length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
+      h('thead', null, h('tr', null, ['model', 'type', 'limit', ...cols.map(x => x + ' (name it uses)'), 'now', 'roles', ''].map(x => h('th', null, x)))),
+      h('tbody', null, keys.map(k => modelRow(k, draft.models[k], cols))))) : h('div', { class: 'empty' }, 'No models yet.'),
+    h('div', { class: 'row', style: { marginTop: '8px' } }, addIn, h('button', { onclick: () => {
+      const n = addIn.value.trim(), k = p + ':' + n; if (!n || draft.models[k]) return;
+      const first = harnessOrder()[0] || 'pi';
+      draft.models[k] = { harness: { [first]: `${p}/${n}` } }; render();
+    } }, 'Add model')));
+}
+
+function models() {
+  const ms = draft.models ||= {}, ps = draft.providers ||= {}, cols = harnessCols();
+  const provs = [...new Set([...Object.keys(ps), ...Object.keys(ms).map(k => k.slice(0, k.indexOf(':')))])].sort();
+  const addP = h('input', { type: 'text', placeholder: 'provider, e.g. unswarm', style: { width: '200px' } });
+  return h('div', null,
+    h('p', { class: 'lede' }, 'Each model belongs to a provider. ', h('b', null, 'Limit'), ' is how many requests it takes at once (empty = unlimited); the provider\'s limit is shared by all its models, and a provider that ',
+      h('b', null, 'serves one model at a time'), ' makes other models wait until it is idle. Tick the harnesses that can run a model and give the name each one uses for it. When a model is full, roles fall back to their next model, or agents are told busy.'),
+    harnessPanel(),
+    provs.map(p => providerCard(p, Object.keys(ms).filter(k => k.startsWith(p + ':')).sort(), cols)),
+    h('div', { class: 'row' }, addP, h('button', { onclick: () => { const k = addP.value.trim(); if (k && !ps[k] && !k.includes(':')) { ps[k] = {}; render(); } } }, 'Add provider')));
+}
+
+// role editor: models with priority and an optional harness pin
+function roleModels(r) {
+  r.models = (r.models || []).map(x => typeof x === 'string' ? { model: x, priority: 0 } : x);
+  const keys = Object.keys(draft.models || {}).sort();
+  const order = harnessOrder();
+  const tries = [...r.models].map((x, i) => [x, i]).sort((a, b) => ((a[0].priority || 0) - (b[0].priority || 0)) || (a[1] - b[1]))
+    .flatMap(([x]) => { const m = draft.models?.[x.model]; if (!m) return x.model.includes(':') ? [x.model + ' (raw)'] : [];
+      return (x.harness ? [x.harness] : order).filter(hh => m.harness?.[hh] && order.includes(hh)).map(hh => `${x.model} (${hh})`); });
+  return h('div', null,
+    h('table', { class: 'rules rolemodels' },
+      h('thead', null, h('tr', null, ['priority', 'model', 'harness', ''].map(x => h('th', null, x)))),
+      h('tbody', null, r.models.map((x, i) => {
+        const m = draft.models?.[x.model];
+        const opts = [...new Set([...keys, x.model].filter(Boolean))];
+        return h('tr', null,
+          h('td', null, h('input', { type: 'number', value: x.priority || 0, style: { width: '64px' }, oninput: e => { x.priority = parseInt(e.target.value, 10) || 0; render(); } })),
+          h('td', null, h('select', { onchange: e => { x.model = e.target.value; delete x.harness; render(); } },
+            opts.map(k => h('option', { value: k, selected: k === x.model }, draft.models?.[k] ? k : k + ' (not in registry)')))),
+          h('td', null, h('select', { disabled: !m, onchange: e => { if (e.target.value) x.harness = e.target.value; else delete x.harness; render(); } },
+            [h('option', { value: '' }, 'by harness priority'), ...Object.keys(m?.harness || {}).map(hh => h('option', { value: hh, selected: x.harness === hh }, hh))])),
+          h('td', null, btn('✕', () => { r.models.splice(i, 1); render(); }, 'danger')));
+      }))),
+    h('div', { class: 'row', style: { marginTop: '6px' } },
+      h('button', { class: 'small', disabled: !keys.length, onclick: () => { r.models.push({ model: keys[0], priority: Math.max(-1, ...r.models.map(x => x.priority || 0)) + 1 }); render(); } }, 'Add model'),
+      h('span', { class: 'sub' }, tries.length ? 'Tries: ' + tries.join(' → ') : 'Nothing can run: no model is on an installed, enabled harness.')));
 }
 
 // ---- limits / resources / retention / notify -----------------------------
@@ -257,12 +389,14 @@ function limits() {
     h('h2', null, 'Concurrent workers'),
     h('div', { class: 'panel' }, h('div', { class: 'row' }, classNames.map(c => h('span', { class: 'row' }, h('span', { class: 'tag' }, c), num(lc, c, { style: { width: '56px' } }))),
       h('span', null, 'total'), num(draft.limits, 'max_spawned', { style: { width: '56px' } })),
-      h('div', { class: 'sub' }, 'Spawned workers per model class (local shares one GPU, so keep it low).')),
+      h('div', { class: 'sub' }, 'Optional extra cap on busy spawned workers per model class; leave empty for none. Per-server capacity belongs in the Models tab.'),
+      field('When full', selL(draft.limits, 'when_full', [['reject', 'tell agents busy'], ['queue', 'queue agents\' delegations']]),
+        'What an agent\'s delegation gets when no model in the role has room. Yours always queue.')),
     h('h2', null, 'Resources'),
     Object.keys(res).length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
       h('thead', null, h('tr', null, ['name', 'kind', 'total', 'reserved', 'unit', 'note', ''].map(x => h('th', null, x)))),
       h('tbody', null, Object.entries(res).map(([n, r]) => h('tr', null, h('td', { class: 'mono' }, n),
-        h('td', null, sel(r, 'kind', ['counted', 'exclusive'])), h('td', null, num(r, 'total', { style: { width: '70px' } })),
+        h('td', null, sel(r, 'kind', ['counted', 'exclusive', 'switched'])), h('td', null, num(r, 'total', { style: { width: '70px' } })),
         h('td', null, num(r, 'reserved', { style: { width: '70px' } })), h('td', null, text(r, 'unit', { style: { width: '70px' } })),
         h('td', null, text(r, 'note')), h('td', null, btn('✕', () => { delete res[n]; render(); }, 'danger'))))))) : h('div', { class: 'empty' }, 'No resources.'),
     h('div', { class: 'row', style: { marginTop: '8px' } }, addR, h('button', { onclick: () => { const k = addR.value.trim(); if (k && !res[k]) { res[k] = { kind: 'counted', total: 1, reserved: 0 }; render(); } } }, 'Add resource'),

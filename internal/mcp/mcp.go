@@ -47,14 +47,15 @@ func strs(desc string) map[string]any {
 }
 
 var tools = []tool{
-	{Name: "at_guide", method: "guide", Description: "agents.teams: what you may delegate right now. Returns your agent id, the roles granted to you (with when-to-use text and whether each is allowed, needs the user's approval, or is denied), live guidance from the user, and how to wait for results. Call this before delegating; only the roles it lists exist for you.",
+	{Name: "at_guide", method: "guide", Description: "agents.teams: what you may delegate right now. Returns your agent id, the roles granted to you (with when-to-use text, whether each is allowed, needs the user's approval, or is denied, and whether it has capacity right now: available / busy_reason), live guidance from the user, and how to wait for results. Call this before delegating; only the roles it lists exist for you.",
 		InputSchema: obj(map[string]any{})},
 	{Name: "at_status", method: "status", Description: "agents.teams: live agents, open tasks, resource leases (GPU/CPU), pending approvals and questions, and the latest #ops posts.",
 		InputSchema: obj(map[string]any{})},
-	{Name: "at_delegate", method: "delegate", Description: "agents.teams: hand a task to a worker. Give `role` (one of your granted roles from at_guide) to start a new worker, or `to` (a live agent id) to assign it to an existing agent. Returns task_id and state: queued/running (it will run), pending_approval (the user must approve), backlog (denied but kept as a card) or denied (with reason). The result arrives in your inbox as a task.result event.",
+	{Name: "at_delegate", method: "delegate", Description: "agents.teams: hand a task to a worker. Give `role` (one of your granted roles from at_guide) to start a new worker, or `to` (a live agent id) to assign it to an existing agent. Returns task_id and state: running (started), queued (waits for capacity), pending_approval (the user must approve), backlog (denied but kept as a card), busy (no model for the role has capacity right now: nothing was created; do the work yourself or try later) or denied (with reason). The result arrives in your inbox as a task.result event.",
 		InputSchema: obj(map[string]any{"role": str("Role name from at_guide"), "to": str("Live agent id (instead of role)"),
 			"task": str("The full task: goal, context, constraints, and what the final report must contain"), "title": str("Short card title"),
-			"project_dir": str("Absolute project directory (defaults to yours)")}, "task")},
+			"project_dir": str("Absolute project directory (defaults to yours)"),
+			"queue":       boo("When nothing has capacity: true waits in the queue, false returns busy. Default: the user's setting (see when_full in at_guide)")}, "task")},
 	{Name: "at_send", method: "send", Description: "agents.teams: message an agent (id) or \"user\". mode: prompt (default), steer (interrupt its current turn), follow_up (after its current turn).",
 		InputSchema: obj(map[string]any{"to": str("Agent id or \"user\""), "text": str("Message"), "mode": str("prompt | steer | follow_up"), "task_id": str("Related task (optional)")}, "to", "text")},
 	{Name: "at_inbox", method: "inbox", Description: "agents.teams: events addressed to you since you last read: messages, questions to you, answers, task results, approval decisions. Advances your read cursor.",

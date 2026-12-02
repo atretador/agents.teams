@@ -136,8 +136,9 @@ h2:first-child { margin-top: 0; }
 .empty { color: var(--dim); padding: 28px 20px; text-align: center; border: 1px dashed var(--line2); border-radius: 14px; background: color-mix(in srgb, var(--panel) 50%, transparent); }
 .dim { color: var(--dim); }
 .sub { color: var(--faint); font-size: 12.5px; }
-.tag { font-family: var(--mono); font-size: 11.5px; background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; color: var(--dim); line-height: 18px; display: inline-block; }
+.tag { white-space: nowrap; font-family: var(--mono); font-size: 11.5px; background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; color: var(--dim); line-height: 18px; display: inline-block; }
 .tag.accent { color: var(--accent); background: var(--accent-bg); border-color: transparent; }
+.tag.warn { color: var(--needs); border-color: var(--needs); }
 
 /* ---- board ---- */
 .toolbar { display: flex; gap: 14px; align-items: center; margin-bottom: 16px; }
@@ -373,3 +374,9 @@ input[type=color] { width: 34px; height: 26px; padding: 0; border-radius: 8px; b
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+.harnessrow { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+.harness { display: flex; gap: 10px; align-items: center; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; background: var(--panel2); }
+.harness.off { opacity: .55; }
+.harness .hn { font-family: var(--mono); font-weight: 600; }
+.provcard .pname { font-size: 15px; }
+.rolemodels { width: auto; }

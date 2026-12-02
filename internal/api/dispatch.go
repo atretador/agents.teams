@@ -45,6 +45,12 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 	case "unregister":
 		b.Unregister(caller)
 		return nil, nil
+	case "activity":
+		p, err := decode[broker.ActivityParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{}, b.Activity(caller, p)
 	case "agents.list":
 		p, _ := decode[struct {
 			All bool `json:"all"`

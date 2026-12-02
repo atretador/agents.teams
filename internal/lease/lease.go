@@ -43,6 +43,15 @@ type Request struct {
 	Reason    string
 	TTL       time.Duration
 	Wait      time.Duration
+	// Force grants the full amount even over capacity. The broker uses it for work it
+	// cannot refuse (an attached session that is already running a local model), so the
+	// resource shows as over-subscribed and new requests are turned away.
+	Force bool
+	// Key and Slots apply to switched resources: a server that serves one model at a
+	// time. A lease is granted while every holder has the same Key and fewer than
+	// Slots of them hold it; a different Key waits until the resource is idle.
+	Key   string
+	Slots int
 }
 
 func (m *Manager) usedLocked(name string) (used int, exclusiveHeld bool, holders []model.Lease) {
@@ -65,9 +74,33 @@ func (m *Manager) tryLocked(r Request) (int, error) {
 	if !ok {
 		return 0, fmt.Errorf("unknown resource %q", r.Resource)
 	}
+	if r.Force {
+		if r.Amount <= 0 {
+			return 1, nil
+		}
+		return r.Amount, nil
+	}
 	used, excl, holders := m.usedLocked(r.Resource)
 	if excl {
 		return 0, nil
+	}
+	if res.Kind == "switched" {
+		if r.Exclusive { // the whole server: only when idle
+			if len(holders) > 0 {
+				return 0, nil
+			}
+			return 1, nil
+		}
+		for _, h := range holders {
+			if h.Key != r.Key {
+				return 0, nil
+			}
+		}
+		amt, slots := max(r.Amount, 1), max(r.Slots, 1)
+		if used+amt > slots {
+			return 0, nil
+		}
+		return amt, nil
 	}
 	if res.Kind == "exclusive" || r.Exclusive {
 		if len(holders) > 0 {
@@ -127,7 +160,7 @@ func (m *Manager) Acquire(r Request) (*model.Lease, []model.Lease, error) {
 			now := m.now()
 			l := &model.Lease{ID: fmt.Sprintf("l-%d", m.next), Resource: r.Resource, Amount: amt,
 				Exclusive: r.Exclusive || m.resources[r.Resource].Kind == "exclusive", Owner: r.Owner, Reason: r.Reason,
-				AcquiredAt: now, ExpiresAt: now.Add(r.TTL)}
+				Key: r.Key, Slots: r.Slots, AcquiredAt: now, ExpiresAt: now.Add(r.TTL)}
 			m.leases[l.ID] = l
 			return l, nil, nil
 		}
@@ -137,6 +170,40 @@ func (m *Manager) Acquire(r Request) (*model.Lease, []model.Lease, error) {
 		}
 		m.cond.Wait()
 	}
+}
+
+// Check reports, without granting anything, whether r could be granted right now,
+// and who holds the resource.
+func (m *Manager) Check(r Request) (bool, []model.Lease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.expireLocked()
+	amt, err := m.tryLocked(r)
+	_, _, holders := m.usedLocked(r.Resource)
+	return amt > 0, holders, err
+}
+
+// Reown hands leases to a new owner (a reservation becoming a worker's).
+func (m *Manager) Reown(ids []string, owner string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range ids {
+		if l, ok := m.leases[id]; ok {
+			l.Owner = owner
+		}
+	}
+}
+
+// ExclusiveHolder returns the lease holding resource exclusively, if any.
+func (m *Manager) ExclusiveHolder(resource string) (model.Lease, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.leases {
+		if l.Resource == resource && l.Exclusive {
+			return *l, true
+		}
+	}
+	return model.Lease{}, false
 }
 
 func (m *Manager) Renew(id string, ttl time.Duration) (*model.Lease, error) {
@@ -244,7 +311,15 @@ func (m *Manager) Status() ([]model.Resource, []model.Lease) {
 		if holders == nil {
 			holders = []model.Lease{}
 		}
-		res = append(res, model.Resource{Name: n, Kind: r.Kind, Total: r.Total, Used: used, Reserved: r.Reserved, Unit: r.Unit, Note: r.Note, Holders: holders})
+		mr := model.Resource{Name: n, Kind: r.Kind, Total: r.Total, Used: used, Reserved: r.Reserved, Unit: r.Unit, Note: r.Note, Holders: holders}
+		if r.Kind == "switched" {
+			// total is the serving model's slots (1 when idle or held whole)
+			mr.Total = 1
+			if len(holders) > 0 && !holders[0].Exclusive {
+				mr.Key, mr.Total = holders[0].Key, max(holders[0].Slots, 1)
+			}
+		}
+		res = append(res, mr)
 		all = append(all, holders...)
 	}
 	// leases on resources removed from config

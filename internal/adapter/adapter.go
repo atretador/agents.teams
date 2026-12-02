@@ -100,3 +100,9 @@ type Adapter interface {
 	Harness() string // "pi" | "claude" | "opencode"
 	Start(ctx context.Context, spec Spec) (Worker, error)
 }
+
+// Availabler is implemented by adapters that can tell whether their harness is
+// installed. Harnesses that are not get no workers.
+type Availabler interface {
+	Available() bool
+}

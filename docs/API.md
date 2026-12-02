@@ -30,6 +30,7 @@ HTTP 401 for bad token). Error codes: `bad_request`, `not_found`, `denied`, `con
 |---|---|---|
 | `register` | `{harness: "claude"\|"pi"\|"opencode", cwd, pid, name?, model?}` | `{agent_id}` — an attached participant. Liveness is tracked by `pid`. Re-registering the same pid returns the same id. |
 | `unregister` | `{}` | `{}` |
+| `activity` | `{state: "working"\|"idle", model?}` | `{}` — an attached session reports when it runs a turn (and model switches), so its model's capacity counts it (`models.*.attached`). The pi extension sends it; Claude Code and opencode sessions don't. |
 | `agents.list` | `{all?: bool}` | `{agents: [Agent]}` (live only unless `all`) |
 | `abort` | `{id}` | `{}` — abort a spawned worker's current turn |
 | `close` | `{id}` | `{}` — terminate a spawned worker; its card goes to `done` with outcome `closed` if open |
@@ -46,7 +47,7 @@ HTTP 401 for bad token). Error codes: `bad_request`, `not_found`, `denied`, `con
 
 | Method | Params | Result |
 |---|---|---|
-| `delegate` | `{role?, to?, task, title?, project_dir?}` — exactly one of `role` (a granted role) or `to` (a live agent id) | `{task_id, state, agent_id?, reason?}`. `state` is `running`, `queued`, `pending_approval`, `backlog` (denied but kept as an unassigned card) or `denied`. |
+| `delegate` | `{role?, to?, task, title?, project_dir?, queue?: bool}` — exactly one of `role` (a granted role) or `to` (a live agent id) | `{task_id, state, agent_id?, reason?}`. `state` is `running` (capacity reserved, worker starting), `queued` (waiting for capacity; `reason` says why), `pending_approval`, `backlog` (denied but kept as an unassigned card), `busy` (no model in the role's chain has room now; nothing was created, `reason` names the full resources and who holds them) or `denied`. When nothing has room, `queue` picks `queued` (true) or `busy` (false); unset follows `limits.when_full` for agents, and the user's delegations always queue. |
 | `send` | `{to, text, mode?: "prompt"\|"steer"\|"follow_up", task_id?}` | `{message_id, delivered: bool}` — `to` is an agent id or `user` |
 | `inbox` | `{since?: cursor}` | `{items: [Event], cursor}` — events addressed to the caller: `message`, `answer`, `question` (to caller), `task.result`, `approval.decided` for its requests |
 | `wait` | `{ids?: [agent or task ids], me?: bool, cursor?: int, timeout_s?: 60 (max 300)}` | `{events: [Event], cursor, timed_out}` — blocks until a matching event after `cursor`. `me` matches the caller's inbox events. `ids` matches events whose `agent` or `task` is in the list. With neither, any event. |
@@ -114,15 +115,18 @@ Lease    {id, resource, amount, exclusive, owner, reason, acquired_at, expires_a
 Resource {name, kind: "counted"|"exclusive", total, used, reserved, holders: [Lease]}
 Approval {id, from, verb, target, role, class, task_id, summary, state: "pending"|"allowed"|"blocked"|"expired", created_at, decided_by}
 Guide    {enabled: bool, master: bool, guidance: string,
-          roles: [{name, description, when, profile, class, models: [string]}],
+          roles: [{name, description, when, profile, class, models: [string], action,
+                   available: bool,      // a delegation now would start at once
+                   busy_reason?: string}], // why not
           can: {delegate, create_task, message, ask_user}, // "allow"|"ask"|"deny" as a summary for this caller
+          when_full: "reject"|"queue", // what this caller's delegation gets when nothing has room
           leases_hint: string}
 ```
 
 Event `type` values:
 `agent.registered`, `agent.state`, `agent.exited`, `agent.text`, `agent.tool`, `agent.usage`,
 `message`, `question`, `answer`, `task.created`, `task.updated`, `task.result`, `post`,
-`approval.requested`, `approval.decided`, `policy.denied`, `lease.granted`, `lease.released`,
+`approval.requested`, `approval.decided`, `policy.denied`, `delegate.busy`, `lease.granted`, `lease.released`,
 `lease.expired`, `config.changed`, `master.changed`, `pause.changed`.
 
 ## MCP tools (mapping)

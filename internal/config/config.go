@@ -15,18 +15,22 @@ import (
 )
 
 type Config struct {
-	Server    Server              `toml:"server" json:"server"`
-	Policy    Policy              `toml:"policy" json:"policy"`
-	Classes   map[string]string   `toml:"classes" json:"classes"` // provider -> local|cloud|claude (overrides inference)
-	Limits    Limits              `toml:"limits" json:"limits"`
-	Roles     map[string]Role     `toml:"roles" json:"roles"`
-	Grants    map[string]Grant    `toml:"grants" json:"grants"` // caller pattern -> grant
-	Guidance  Guidance            `toml:"guidance" json:"guidance"`
-	Resources map[string]Resource `toml:"resources" json:"resources"`
-	Retention Retention           `toml:"retention" json:"retention"`
-	Notify    Notify              `toml:"notify" json:"notify"`
-	Workers   Workers             `toml:"workers" json:"workers"`
-	Providers map[string]ProvInfo `toml:"-" json:"providers,omitempty"` // discovered, read-only
+	Server     Server                `toml:"server" json:"server"`
+	Policy     Policy                `toml:"policy" json:"policy"`
+	Classes    map[string]string     `toml:"classes" json:"classes"` // provider -> local|cloud|claude (overrides inference)
+	Limits     Limits                `toml:"limits" json:"limits"`
+	Harnesses  map[string]HarnessCfg `toml:"harnesses" json:"harnesses"` // pi | opencode | claude -> priority, disabled
+	Providers  map[string]Provider   `toml:"providers" json:"providers"` // what a provider's models share
+	Models     map[string]Model      `toml:"models" json:"models"`       // model registry, keyed "provider:model"
+	Roles      map[string]Role       `toml:"roles" json:"roles"`
+	Grants     map[string]Grant      `toml:"grants" json:"grants"` // caller pattern -> grant
+	Guidance   Guidance              `toml:"guidance" json:"guidance"`
+	Resources  map[string]Resource   `toml:"resources" json:"resources"`
+	Retention  Retention             `toml:"retention" json:"retention"`
+	Notify     Notify                `toml:"notify" json:"notify"`
+	Workers    Workers               `toml:"workers" json:"workers"`
+	Discovered map[string]ProvInfo   `toml:"-" json:"discovered,omitempty"` // providers found in pi's models.json, read-only
+	Installed  map[string]bool       `toml:"-" json:"installed,omitempty"`  // harness -> its binary is on PATH, read-only
 }
 
 type Server struct {
@@ -53,12 +57,13 @@ type Rule struct {
 	MaxConcurrent int    `toml:"max_concurrent" json:"max_concurrent,omitempty"`
 	MaxPerHour    int    `toml:"max_per_hour" json:"max_per_hour,omitempty"`
 	Fallback      string `toml:"fallback" json:"fallback,omitempty"` // "create_task": a denied delegate becomes a backlog card
-	Note          string `toml:"note" json:"note,omitempty"`
+	Note          string `toml:"note,omitempty" json:"note,omitempty"`
 }
 
 type Limits struct {
-	Class      map[string]int `toml:"class" json:"class"`             // concurrent spawned workers per class
-	MaxSpawned int            `toml:"max_spawned" json:"max_spawned"` // total
+	Class      map[string]int `toml:"class" json:"class"`             // optional extra cap on busy spawned workers per class; 0 or absent = none
+	MaxSpawned int            `toml:"max_spawned" json:"max_spawned"` // total live spawned workers
+	WhenFull   string         `toml:"when_full" json:"when_full"`     // what an agent's delegation gets when nothing has room: reject | queue (the user's always queue)
 }
 
 type Budget struct {
@@ -68,12 +73,12 @@ type Budget struct {
 }
 
 type Role struct {
-	Description string   `toml:"description" json:"description"`
-	Profile     string   `toml:"profile" json:"profile"`
-	Models      []string `toml:"models" json:"models"`     // fallback chain, "harness:model", e.g. "pi:local/fast-model"
-	Guidance    string   `toml:"guidance" json:"guidance"` // appended to the worker's system prompt
-	Budget      Budget   `toml:"budget" json:"budget"`
-	Color       string   `toml:"color" json:"color,omitempty"` // dashboard card colour, "#rrggbb"; empty = automatic
+	Description string     `toml:"description" json:"description"`
+	Profile     string     `toml:"profile" json:"profile"`
+	Models      RoleModels `toml:"models" json:"models"`     // registry models by priority (lower first)
+	Guidance    string     `toml:"guidance" json:"guidance"` // appended to the worker's system prompt
+	Budget      Budget     `toml:"budget" json:"budget"`
+	Color       string     `toml:"color" json:"color,omitempty"` // dashboard card colour, "#rrggbb"; empty = automatic
 }
 
 type Grant struct {
@@ -92,7 +97,7 @@ type Resource struct {
 	Total    int    `toml:"total" json:"total"`
 	Reserved int    `toml:"reserved" json:"reserved"` // standing reservation (e.g. VRAM of loaded models)
 	Unit     string `toml:"unit" json:"unit,omitempty"`
-	Note     string `toml:"note" json:"note,omitempty"`
+	Note     string `toml:"note,omitempty" json:"note,omitempty"`
 }
 
 type Retention struct {
@@ -151,31 +156,44 @@ func Default() *Config {
 				{From: "*", Action: "allow"},
 			},
 		},
-		Classes: map[string]string{},
-		Limits:  Limits{Class: map[string]int{"local": 1, "cloud": 4, "claude": 2}, MaxSpawned: 8},
+		Classes:   map[string]string{},
+		Limits:    Limits{Class: map[string]int{"claude": 2}, MaxSpawned: 8, WhenFull: "reject"},
+		Harnesses: map[string]HarnessCfg{"pi": {Priority: 0}, "opencode": {Priority: 1}, "claude": {Priority: 2}},
+		Providers: map[string]Provider{
+			"local": {Type: "local", Limit: 1, BlockedBy: []string{"gpu"},
+				Note: "placeholder: rename to your local server's provider and set limit to its parallel requests"},
+			"opencode":  {Type: "cloud"},
+			"anthropic": {Type: "cloud"},
+		},
+		Models: map[string]Model{
+			"local:fast-model":                  {Harness: map[string]string{"pi": "local/fast-model"}, Note: "placeholder"},
+			"local:large-model":                 {Harness: map[string]string{"pi": "local/large-model"}, Note: "placeholder"},
+			"opencode:deepseek-v4.1-flash-free": {Harness: map[string]string{"opencode": "opencode/deepseek-v4.1-flash-free"}},
+			"anthropic:sonnet":                  {Harness: map[string]string{"claude": "sonnet"}},
+		},
 		Roles: map[string]Role{
 			"explorer": {Description: "Read-only survey of a codebase; answers 'where is X' / 'how does Y work' with file:line citations.",
-				Profile: "read-only", Models: []string{"pi:local/fast-model", "opencode:opencode/deepseek-v4.1-flash-free"},
+				Profile: "read-only", Models: RoleModels{{Model: "local:fast-model", Priority: 0}, {Model: "opencode:deepseek-v4.1-flash-free", Priority: 1}},
 				Guidance: "You are an explorer. Do not modify files. Read what you need and finish with a concise report that cites file paths with line numbers.",
 				Budget:   Budget{MaxTurns: 30, MaxMinutes: 15}},
 			"researcher": {Description: "Docs and web lookups; returns sourced answers.",
-				Profile: "read-web", Models: []string{"opencode:opencode/deepseek-v4.1-flash-free"},
+				Profile: "read-web", Models: RoleModels{{Model: "opencode:deepseek-v4.1-flash-free", Priority: 0}},
 				Guidance: "You are a researcher. Find the answer in documentation or on the web and finish with a short answer plus source URLs.",
 				Budget:   Budget{MaxTurns: 30, MaxMinutes: 15}},
 			"tester": {Description: "Runs an existing build or test command and reports failures. Does not edit source.",
-				Profile: "shell", Models: []string{"pi:local/fast-model"},
+				Profile: "shell", Models: RoleModels{{Model: "local:fast-model", Priority: 0}},
 				Guidance: "You are a tester. Run the requested build/test commands, do not edit source files, and finish with a report of what passed and what failed (with the key error lines).",
 				Budget:   Budget{MaxTurns: 20, MaxMinutes: 30}},
 			"planner": {Description: "Turns a goal into concrete steps; no edits.",
-				Profile: "read-only", Models: []string{"opencode:opencode/deepseek-v4.1-flash-free", "pi:local/large-model"},
+				Profile: "read-only", Models: RoleModels{{Model: "opencode:deepseek-v4.1-flash-free", Priority: 0}, {Model: "local:large-model", Priority: 1}},
 				Guidance: "You are a planner. Do not modify files. Finish with a numbered plan; each step names the files involved.",
 				Budget:   Budget{MaxTurns: 30, MaxMinutes: 20}},
 			"reviewer": {Description: "Reviews a diff or worktree and reports findings.",
-				Profile: "read-only", Models: []string{"opencode:opencode/deepseek-v4.1-flash-free", "pi:local/large-model"},
+				Profile: "read-only", Models: RoleModels{{Model: "opencode:deepseek-v4.1-flash-free", Priority: 0}, {Model: "local:large-model", Priority: 1}},
 				Guidance: "You are a reviewer. Do not modify files. Finish with findings ranked by severity, each with file:line and a concrete failure scenario.",
 				Budget:   Budget{MaxTurns: 30, MaxMinutes: 20}},
 			"implementer": {Description: "Makes a change in its own git worktree and runs the tests.",
-				Profile: "edit-worktree", Models: []string{"claude:sonnet", "pi:local/large-model"},
+				Profile: "edit-worktree", Models: RoleModels{{Model: "anthropic:sonnet", Priority: 0}, {Model: "local:large-model", Priority: 1}},
 				Guidance: "You are an implementer working in your own git worktree. Make the change, run the relevant tests, commit on the worktree branch, and finish with a summary of what changed and the test results.",
 				Budget:   Budget{MaxTurns: 80, MaxMinutes: 60}},
 		},
@@ -258,6 +276,23 @@ func (c *Config) fill() {
 	if c.Limits.MaxSpawned == 0 {
 		c.Limits.MaxSpawned = d.Limits.MaxSpawned
 	}
+	if c.Limits.WhenFull == "" {
+		c.Limits.WhenFull = d.Limits.WhenFull
+	}
+	if c.Models == nil {
+		c.Models = map[string]Model{}
+	}
+	if c.Providers == nil {
+		c.Providers = map[string]Provider{}
+	}
+	if c.Harnesses == nil {
+		c.Harnesses = map[string]HarnessCfg{}
+	}
+	for i, h := range HarnessNames { // a harness missing from [harnesses] keeps its default place
+		if _, ok := c.Harnesses[h]; !ok {
+			c.Harnesses[h] = HarnessCfg{Priority: i}
+		}
+	}
 	if c.Roles == nil {
 		c.Roles = map[string]Role{}
 	}
@@ -312,16 +347,15 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("policy.rule[%d]: fallback must be create_task", i)
 		}
 	}
+	switch c.Limits.WhenFull {
+	case "reject", "queue":
+	default:
+		return fmt.Errorf("limits.when_full must be reject or queue, got %q", c.Limits.WhenFull)
+	}
+	if err := c.validateRegistry(); err != nil {
+		return err
+	}
 	for name, r := range c.Roles {
-		if len(r.Models) == 0 {
-			return fmt.Errorf("roles.%s: needs at least one model", name)
-		}
-		for _, m := range r.Models {
-			h, _, ok := strings.Cut(m, ":")
-			if !ok || (h != "pi" && h != "claude" && h != "opencode") {
-				return fmt.Errorf("roles.%s: model %q must be harness:model with harness pi, claude or opencode", name, m)
-			}
-		}
 		switch r.Profile {
 		case "read-only", "read-web", "shell", "edit-worktree", "full":
 		default:
@@ -329,8 +363,10 @@ func (c *Config) Validate() error {
 		}
 	}
 	for name, r := range c.Resources {
-		if r.Kind != "counted" && r.Kind != "exclusive" {
-			return fmt.Errorf("resources.%s: kind must be counted or exclusive", name)
+		switch r.Kind {
+		case "counted", "exclusive", "switched":
+		default:
+			return fmt.Errorf("resources.%s: kind must be counted, exclusive or switched", name)
 		}
 	}
 	for _, v := range []string{c.Retention.Audit, c.Retention.Transcripts} {

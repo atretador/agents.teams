@@ -98,6 +98,11 @@ func (b *Broker) Guide(callerID string) (model.Guide, error) {
 	defer b.mu.Unlock()
 	g := model.Guide{AgentID: caller.ID, Master: b.cfg.Policy.Master, Paused: b.paused, Can: map[string]string{}, Roles: []model.GuideRole{}}
 	g.Enabled = g.Master || caller.ID == "user"
+	now := time.Now()
+	g.WhenFull = b.cfg.Limits.WhenFull
+	if caller.ID == "user" {
+		g.WhenFull = "queue"
+	}
 	var guidance []string
 	if b.cfg.Guidance.Global != "" {
 		guidance = append(guidance, b.cfg.Guidance.Global)
@@ -117,19 +122,49 @@ func (b *Broker) Guide(callerID string) (model.Guide, error) {
 	if g.Enabled {
 		for _, name := range policy.GrantedRoles(b.cfg, caller) {
 			r := b.cfg.Roles[name]
-			gr := model.GuideRole{Name: name, Description: r.Description, When: policy.WhenText(b.cfg, caller, name), Profile: r.Profile, Models: r.Models, Action: "deny"}
-			for _, m := range r.Models {
-				d := policy.Evaluate(b.cfg.Policy.Rules, policy.Request{Caller: caller, Verb: "delegate", To: "role:" + name, ToClass: b.classOf(m), Profile: r.Profile, Project: caller.Project})
-				if d.Action != "deny" {
-					gr.Action, gr.Class = d.Action, b.classOf(m)
-					break
+			gr := model.GuideRole{Name: name, Description: r.Description, When: policy.WhenText(b.cfg, caller, name), Profile: r.Profile, Models: []string{}, Action: "deny"}
+			allowed := false
+			var busy []string
+			cands := b.candidatesLocked(r)
+			for _, tg := range cands {
+				gr.Models = append(gr.Models, tg.Label())
+			}
+			if len(cands) == 0 {
+				busy = append(busy, "none of this role's models can run on an installed, enabled harness")
+			}
+			for _, tg := range cands {
+				m := tg.ID()
+				d := policy.Evaluate(b.cfg.Policy.Rules, policy.Request{Caller: caller, Verb: "delegate", To: "role:" + name, ToClass: b.classOfTarget(tg), Profile: r.Profile, Project: caller.Project})
+				if d.Action == "deny" {
+					if d.Rule.Fallback == "create_task" && !allowed {
+						gr.Action = "backlog"
+					}
+					continue
 				}
-				if d.Rule.Fallback == "create_task" && gr.Action == "deny" {
-					gr.Action = "backlog"
+				if !allowed {
+					allowed = true
+					gr.Action, gr.Class = d.Action, b.classOfTarget(tg)
+				}
+				if gr.Available {
+					continue
+				}
+				why := ""
+				if b.paused {
+					why = "the user has paused all workers"
+				} else if why = b.ruleRoomLocked(d.RuleIndex, now, 1); why == "" {
+					why = b.modelRoomLocked(m)
+				}
+				if why == "" {
+					gr.Available = true
+				} else {
+					busy = append(busy, tg.Label()+": "+why)
 				}
 			}
-			if gr.Class == "" && len(r.Models) > 0 {
-				gr.Class = b.classOf(r.Models[0])
+			if !gr.Available && (allowed || len(cands) == 0) {
+				gr.BusyReason = strings.Join(busy, "; ")
+			}
+			if gr.Class == "" && len(cands) > 0 {
+				gr.Class = b.classOfTarget(cands[0])
 			}
 			g.Roles = append(g.Roles, gr)
 		}
@@ -223,7 +258,7 @@ func (b *Broker) ConfigGet() (*config.Config, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c := *b.cfg
-	c.Providers = b.providers
+	c.Discovered, c.Installed = b.providers, b.installed
 	return &c, b.cfgRaw
 }
 
@@ -320,7 +355,7 @@ func (b *Broker) applyConfigLocked(c *config.Config) {
 	if fi, err := os.Stat(config.Path()); err == nil {
 		b.cfgMod = fi.ModTime()
 	}
-	b.leases.SetResources(c.Resources)
+	b.leases.SetResources(c.LeaseResources())
 	b.emit("config.changed", "user", "", "", map[string]any{})
 }
 

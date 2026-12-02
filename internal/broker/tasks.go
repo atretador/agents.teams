@@ -20,11 +20,15 @@ type DelegateParams struct {
 	Task       string `json:"task"`
 	Title      string `json:"title"`
 	ProjectDir string `json:"project_dir"`
+	// Queue says what to do when no model in the role's chain has room right now:
+	// true waits in the queue, false returns state "busy". Unset follows
+	// limits.when_full for agents; the user's delegations always queue.
+	Queue *bool `json:"queue,omitempty"`
 }
 
 type DelegateResult struct {
 	TaskID  string `json:"task_id,omitempty"`
-	State   string `json:"state"` // running | queued | pending_approval | backlog | denied
+	State   string `json:"state"` // running | queued | pending_approval | backlog | busy | denied
 	AgentID string `json:"agent_id,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 }
@@ -127,9 +131,14 @@ func (b *Broker) Delegate(callerID string, p DelegateParams) (DelegateResult, er
 	t.Role, t.Profile = p.Role, role.Profile
 	t.Budget = model.Budget{MaxTurns: role.Budget.MaxTurns, MaxMinutes: role.Budget.MaxMinutes, MaxTokens: role.Budget.MaxTokens}
 	action, ruleIdx, firstDeny := "", -1, policy.Decision{RuleIndex: -1}
-	for _, m := range role.Models {
+	cands := b.candidatesLocked(role)
+	if len(cands) == 0 {
+		return deny(fmt.Sprintf("none of role %s's models can run on an installed, enabled harness", p.Role))
+	}
+	for _, tg := range cands {
+		m := tg.ID()
 		d := policy.Evaluate(b.cfg.Policy.Rules, policy.Request{Caller: caller, Verb: "delegate", To: "role:" + p.Role,
-			ToClass: b.classOf(m), Profile: role.Profile, Project: project})
+			ToClass: b.classOfTarget(tg), Profile: role.Profile, Project: project})
 		if d.Action == "deny" {
 			if firstDeny.RuleIndex < 0 {
 				firstDeny = d
@@ -156,20 +165,40 @@ func (b *Broker) Delegate(callerID string, p DelegateParams) (DelegateResult, er
 		return deny(ruleReason(firstDeny))
 	}
 	t.RuleIndex = ruleIdx
-	b.tasks[t.ID] = t
-	b.ruleHist[ruleIdx] = append(b.ruleHist[ruleIdx], time.Now())
+	now := time.Now()
 	if action == "ask" {
+		b.tasks[t.ID] = t
+		b.ruleHist[ruleIdx] = append(b.ruleHist[ruleIdx], now)
 		t.State = model.TaskPendingApproval
 		b.saveTask(t)
 		b.emit("task.created", caller.ID, t.ID, "", t)
 		ap := b.requestApprovalLocked(caller, "delegate", "role:"+p.Role, p.Role, b.classOf(t.Candidates[0]), t)
 		return DelegateResult{TaskID: t.ID, State: "pending_approval", Reason: "waiting for the user to approve (" + ap.ID + ")"}, nil
 	}
-	t.State = model.TaskQueued
+	queue := caller.ID == "user" || b.cfg.Limits.WhenFull == "queue"
+	if p.Queue != nil {
+		queue = *p.Queue
+	}
+	if why := b.tryStartLocked(t, now, 1); why != "" {
+		if !queue {
+			reason := "no capacity right now (" + why + "). Do the work yourself, or try again later; queue=true waits for capacity instead."
+			b.emit("delegate.busy", caller.ID, "", caller.ID, map[string]any{"role": p.Role, "reason": why})
+			return DelegateResult{State: "busy", Reason: reason}, nil
+		}
+		b.tasks[t.ID] = t
+		b.ruleHist[ruleIdx] = append(b.ruleHist[ruleIdx], now)
+		t.State, t.Note = model.TaskQueued, "waiting for capacity: "+why
+		b.saveTask(t)
+		b.emit("task.created", caller.ID, t.ID, "", t)
+		return DelegateResult{TaskID: t.ID, State: "queued", Reason: t.Note}, nil
+	}
+	b.tasks[t.ID] = t
+	b.ruleHist[ruleIdx] = append(b.ruleHist[ruleIdx], now)
+	t.State = model.TaskWorking
 	b.saveTask(t)
 	b.emit("task.created", caller.ID, t.ID, "", t)
-	go b.schedule()
-	return DelegateResult{TaskID: t.ID, State: "queued"}, nil
+	go b.startWorker(t.ID)
+	return DelegateResult{TaskID: t.ID, State: "running"}, nil
 }
 
 func ruleReason(d policy.Decision) string {
@@ -216,34 +245,11 @@ func (b *Broker) schedule() {
 		if t.TargetID != "" {
 			continue
 		}
-		if t.RuleIndex >= 0 && t.RuleIndex < len(b.cfg.Policy.Rules) {
-			r := b.cfg.Policy.Rules[t.RuleIndex]
-			if r.MaxConcurrent > 0 && b.runningForRuleLocked(t.RuleIndex) >= r.MaxConcurrent {
-				continue
-			}
-			if r.MaxPerHour > 0 {
-				n := 0
-				for _, ts := range b.ruleHist[t.RuleIndex] {
-					if now.Sub(ts) < time.Hour {
-						n++
-					}
-				}
-				if n > r.MaxPerHour {
-					t.Note = fmt.Sprintf("rate limit: rule %d allows %d per hour", t.RuleIndex, r.MaxPerHour)
-					continue
-				}
-			}
-		}
-		room := false
-		for _, c := range t.Candidates {
-			if b.classHasRoomLocked(b.classOf(c)) {
-				room = true
-				break
-			}
-		}
-		if !room {
+		if why := b.tryStartLocked(t, now, 0); why != "" {
+			t.Note = "waiting for capacity: " + why
 			continue
 		}
+		t.Note = ""
 		t.State = model.TaskWorking
 		b.saveTask(t)
 		start = append(start, t.ID)
@@ -340,7 +346,10 @@ func (b *Broker) TaskUpdate(callerID string, p TaskUpdateParams) (*model.Task, e
 			}
 			if t.State == model.TaskBacklog && len(t.Candidates) == 0 {
 				role := b.cfg.Roles[t.Role]
-				t.Candidates, t.Profile = role.Models, role.Profile
+				t.Candidates, t.Profile = nil, role.Profile
+				for _, tg := range b.candidatesLocked(role) {
+					t.Candidates = append(t.Candidates, tg.ID())
+				}
 				t.Budget = model.Budget{MaxTurns: role.Budget.MaxTurns, MaxMinutes: role.Budget.MaxMinutes, MaxTokens: role.Budget.MaxTokens}
 				t.RuleIndex = -1
 			}

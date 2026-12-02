@@ -79,6 +79,11 @@ func (w *fakeWorker) Events() <-chan adapter.Event { return w.ev }
 
 func newTestBroker(t *testing.T) (*Broker, map[string]*fakeAdapter) {
 	t.Helper()
+	return newTestBrokerWith(t, nil)
+}
+
+func newTestBrokerWith(t *testing.T, mod func(*config.Config)) (*Broker, map[string]*fakeAdapter) {
+	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("AT_CONFIG_DIR", filepath.Join(dir, "cfg"))
 	t.Setenv("AT_DATA_DIR", filepath.Join(dir, "data"))
@@ -86,8 +91,11 @@ func newTestBroker(t *testing.T) (*Broker, map[string]*fakeAdapter) {
 	cfg := config.Default()
 	cfg.Notify.Desktop = false
 	cfg.Classes = map[string]string{"localprov": "local", "cloudprov": "cloud"}
-	cfg.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only", Models: []string{"pi:localprov/m", "opencode:cloudprov/m"}}
-	cfg.Roles["implementer"] = config.Role{Description: "y", Profile: "read-only", Models: []string{"claude:haiku"}}
+	cfg.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only", Models: raw("pi:localprov/m", "opencode:cloudprov/m")}
+	cfg.Roles["implementer"] = config.Role{Description: "y", Profile: "read-only", Models: raw("claude:haiku")}
+	if mod != nil {
+		mod(cfg)
+	}
 	if err := config.Save(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +150,7 @@ func TestDelegateResultReachesInbox(t *testing.T) {
 		t.Fatalf("how to wait = %q", g.HowToWait)
 	}
 	res, err := b.Delegate(me, DelegateParams{Role: "explorer", Task: "find the main loop"})
-	if err != nil || res.State != "queued" {
+	if err != nil || res.State != "running" {
 		t.Fatalf("delegate = %+v %v", res, err)
 	}
 	w := b.Wait(context.Background(), me, WaitParams{Me: true, TimeoutS: 3})
@@ -159,11 +167,11 @@ func TestDelegateResultReachesInbox(t *testing.T) {
 	if s.Model != "localprov/m" || s.Env["AT_AGENT_ID"] == "" || !strings.Contains(s.SystemAppend, res.TaskID) {
 		t.Fatalf("spec = %+v", s)
 	}
-	// local class limit 1: a second explorer while the first worker is still alive goes to the cloud model
+	// a finished worker idles without holding capacity: a second explorer runs on the local model again
 	res2, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "second"})
 	waitFor(t, "second done", func() bool { st, _ := taskState(b, res2.TaskID); return st == model.TaskDone })
-	if len(ads["opencode"].specs) != 1 {
-		t.Fatalf("second task should fall back to the cloud model; pi=%d opencode=%d", len(ads["pi"].specs), len(ads["opencode"].specs))
+	if len(ads["pi"].specs) != 2 || len(ads["opencode"].specs) != 0 {
+		t.Fatalf("second task should run locally; pi=%d opencode=%d", len(ads["pi"].specs), len(ads["opencode"].specs))
 	}
 	// inbox cursor advanced: the first result is not returned again
 	in := b.Inbox(me, nil)
@@ -194,7 +202,7 @@ func TestApprovalFlowAndAlways(t *testing.T) {
 	}
 	// always-allow rule now lets it through without asking
 	res2, _ := b.Delegate(pi1, DelegateParams{Role: "implementer", Task: "implement Y"})
-	if res2.State != "queued" {
+	if res2.State != "running" {
 		t.Fatalf("after always: %+v", res2)
 	}
 	// block path
@@ -220,7 +228,7 @@ func TestWorkerLimitsAndGuards(t *testing.T) {
 	// a spawned worker delegating to a local model gets a backlog card; to cloud it runs
 	b.mu.Lock()
 	b.agents["pi-99"] = &agentRT{Agent: model.Agent{ID: "pi-99", Kind: "spawned", Harness: "pi", State: "idle"}}
-	b.cfg.Roles["explorer"] = config.Role{Profile: "read-only", Models: []string{"pi:localprov/m"}}
+	b.cfg.Roles["explorer"] = config.Role{Profile: "read-only", Models: raw("pi:localprov/m")}
 	b.mu.Unlock()
 	res, _ = b.Delegate("pi-99", DelegateParams{Role: "explorer", Task: "more local work"})
 	if res.State != "backlog" {
@@ -338,4 +346,262 @@ func TestAnswerMidTurnDoesNotFinishTask(t *testing.T) {
 		t.Fatalf("steer should not hold the task open: %s", tk.State)
 	}
 	b.mu.Unlock()
+}
+
+// capacityConfig: one local slot shared by the "lm" model; "cm" is a cloud model with no cap.
+func capacityConfig(c *config.Config) {
+	c.Providers["localprov"] = config.Provider{Type: "local", Limit: 1, BlockedBy: []string{"gpu"}}
+	c.Models["localprov:m"] = config.Model{Harness: map[string]string{"pi": "localprov/m"}}
+	c.Models["cloudprov:m"] = config.Model{Harness: map[string]string{"opencode": "cloudprov/m"}}
+	c.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only", Models: prio("localprov:m")}
+	c.Roles["tester"] = config.Role{Description: "t", Profile: "read-only", Models: prio("localprov:m", "cloudprov:m")}
+}
+
+func countTasks(b *Broker) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.tasks)
+}
+
+func guideRole(t *testing.T, b *Broker, caller, role string) model.GuideRole {
+	t.Helper()
+	g, err := b.Guide(caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range g.Roles {
+		if r.Name == role {
+			return r
+		}
+	}
+	t.Fatalf("role %s not in guide", role)
+	return model.GuideRole{}
+}
+
+func TestModelCapacity(t *testing.T) {
+	b, ads := newTestBrokerWith(t, capacityConfig)
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	if g, _ := b.Guide(me); g.WhenFull != "reject" {
+		t.Fatalf("when_full = %q", g.WhenFull)
+	}
+	if r := guideRole(t, b, me, "explorer"); !r.Available {
+		t.Fatalf("explorer should be available: %+v", r)
+	}
+
+	// the first explorer takes the only local slot and stays busy (it waits on a question)
+	ads["pi"].ask = true
+	r1, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "one"})
+	if r1.State != "running" {
+		t.Fatalf("first = %+v", r1)
+	}
+	waitFor(t, "question", func() bool { return len(b.Questions()) == 1 })
+	if r := guideRole(t, b, me, "explorer"); r.Available || !strings.Contains(r.BusyReason, "provider:localprov is full") {
+		t.Fatalf("guide should say busy: %+v", r)
+	}
+
+	// an agent is told no, and nothing is created
+	n := countTasks(b)
+	r2, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "two"})
+	if r2.State != "busy" || r2.TaskID != "" || !strings.Contains(r2.Reason, "provider:localprov") || countTasks(b) != n {
+		t.Fatalf("second = %+v (tasks %d→%d)", r2, n, countTasks(b))
+	}
+	// a chain falls through to a model that has room
+	r3, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "three"})
+	if r3.State != "running" {
+		t.Fatalf("tester = %+v", r3)
+	}
+	waitFor(t, "tester done", func() bool { st, _ := taskState(b, r3.TaskID); return st == model.TaskDone })
+	if len(ads["opencode"].specs) != 1 {
+		t.Fatalf("tester should have run on the cloud model")
+	}
+	// asking to queue, and the user's delegations, wait instead
+	yes := true
+	r4, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "four", Queue: &yes})
+	r5, _ := b.Delegate("user", DelegateParams{Role: "explorer", Task: "five"})
+	if r4.State != "queued" || r5.State != "queued" {
+		t.Fatalf("queued = %+v %+v", r4, r5)
+	}
+	// answering frees the slot; the queued ones run one after the other
+	ads["pi"].ask = false
+	if err := b.Answer("user", b.Questions()[0].ID, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{r1.TaskID, r4.TaskID, r5.TaskID} {
+		id := id
+		waitFor(t, "done "+id, func() bool { st, _ := taskState(b, id); return st == model.TaskDone })
+	}
+	if res, _ := b.LeaseStatus(); res[slices(res, "provider:localprov")].Used != 0 {
+		t.Fatalf("slot not released: %+v", res)
+	}
+
+	// an attached pi session on the same model holds the slot while it works
+	pi1, _ := b.Register(RegisterParams{Harness: "pi", Cwd: "/proj", Model: "localprov/m"})
+	if err := b.Activity(pi1, ActivityParams{State: "working"}); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "six"}); r.State != "busy" || !strings.Contains(r.Reason, pi1) {
+		t.Fatalf("attached session should hold the slot: %+v", r)
+	}
+	b.Activity(pi1, ActivityParams{State: "idle"})
+	r7, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "seven"})
+	if r7.State != "running" {
+		t.Fatalf("after idle: %+v", r7)
+	}
+	waitFor(t, "seven done", func() bool { st, _ := taskState(b, r7.TaskID); return st == model.TaskDone })
+
+	// an exclusive GPU lease blocks the local model, and says who holds it
+	l, _ := b.LeaseAcquire(me, LeaseParams{Resource: "gpu", Reason: "trellis"})
+	if r, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "eight"}); r.State != "busy" || !strings.Contains(r.Reason, "gpu is held exclusively by "+me+" (trellis)") {
+		t.Fatalf("gpu lease: %+v", r)
+	}
+	b.LeaseRelease(me, l.Lease.ID)
+
+	// concurrent callers: exactly one gets the slot
+	ads["pi"].ask = true
+	var wg sync.WaitGroup
+	states := make(chan string, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "race"})
+			states <- r.State
+		}()
+	}
+	wg.Wait()
+	close(states)
+	got := map[string]int{}
+	for s := range states {
+		got[s]++
+	}
+	if got["running"] != 1 || got["busy"] != 7 {
+		t.Fatalf("race: %v", got)
+	}
+
+	// paused: no
+	b.SetPaused(true)
+	if r := guideRole(t, b, me, "tester"); r.Available || !strings.Contains(r.BusyReason, "paused") {
+		t.Fatalf("paused guide: %+v", r)
+	}
+}
+
+func slices(res []model.Resource, name string) int {
+	for i, r := range res {
+		if r.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestMaxParallel(t *testing.T) {
+	b, ads := newTestBrokerWith(t, func(c *config.Config) {
+		capacityConfig(c)
+		c.Models["cloudprov:m"] = config.Model{Limit: 1, Harness: map[string]string{"opencode": "cloudprov/m"}}
+		c.Roles["tester"] = config.Role{Description: "t", Profile: "read-only", Models: prio("cloudprov:m")}
+	})
+	ads["opencode"].ask = true
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	if r, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "a"}); r.State != "running" {
+		t.Fatalf("first: %+v", r)
+	}
+	waitFor(t, "question", func() bool { return len(b.Questions()) == 1 })
+	if r, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "b"}); r.State != "busy" || !strings.Contains(r.Reason, "model:cloudprov:m is full") {
+		t.Fatalf("second: %+v", r)
+	}
+}
+
+// A model-swapping server reached from two harnesses: A takes 2 at once, B takes 1,
+// and it serves one of them at a time.
+func TestSwitchedResource(t *testing.T) {
+	b, ads := newTestBrokerWith(t, func(c *config.Config) {
+		c.Classes["sw"] = "local"
+		c.Providers["sw"] = config.Provider{Type: "local", OneAtATime: true}
+		c.Models["sw:A"] = config.Model{Limit: 2, Harness: map[string]string{"pi": "sw/A", "opencode": "sw/A"}}
+		c.Models["sw:B"] = config.Model{Limit: 1, Harness: map[string]string{"pi": "sw/B"}}
+		c.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only", Models: config.RoleModels{{Model: "sw:A", Harness: "pi"}}}
+		c.Roles["researcher"] = config.Role{Description: "r", Profile: "read-only", Models: config.RoleModels{{Model: "sw:A", Harness: "opencode"}}}
+		c.Roles["tester"] = config.Role{Description: "t", Profile: "read-only", Models: prio("sw:B")}
+	})
+	ads["pi"].ask, ads["opencode"].ask = true, true
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+
+	// A on pi and A on opencode share A's 2 slots
+	r1, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "a1"})
+	r2, _ := b.Delegate(me, DelegateParams{Role: "researcher", Task: "a2"})
+	if r1.State != "running" || r2.State != "running" {
+		t.Fatalf("A twice: %+v %+v", r1, r2)
+	}
+	waitFor(t, "questions", func() bool { return len(b.Questions()) == 2 })
+	if r, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "a3"}); r.State != "busy" || !strings.Contains(r.Reason, "model:sw:A is full: 2 of 2") {
+		t.Fatalf("third A: %+v", r)
+	}
+	// B has to wait while A is served
+	if r, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "b1"}); r.State != "busy" || !strings.Contains(r.Reason, "busy with sw:A") {
+		t.Fatalf("B while A: %+v", r)
+	}
+	if r := guideRole(t, b, me, "tester"); r.Available {
+		t.Fatalf("guide should show B busy: %+v", r)
+	}
+	res, _ := b.LeaseStatus()
+	if u := res[slices(res, "provider:sw:serving")]; u.Key != "sw:A" || u.Used != 2 || u.Total != 2 {
+		t.Fatalf("status = %+v", u)
+	}
+
+	// once A is idle, B gets the server, and then A waits
+	ads["pi"].ask, ads["opencode"].ask = false, false
+	for _, q := range b.Questions() {
+		b.Answer("user", q.ID, "ok")
+	}
+	for _, id := range []string{r1.TaskID, r2.TaskID} {
+		id := id
+		waitFor(t, "A done "+id, func() bool { st, _ := taskState(b, id); return st == model.TaskDone })
+	}
+	ads["pi"].ask = true
+	rb, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "b2"})
+	if rb.State != "running" {
+		t.Fatalf("B after A: %+v", rb)
+	}
+	waitFor(t, "B question", func() bool { return len(b.Questions()) == 1 })
+	if r, _ := b.Delegate(me, DelegateParams{Role: "researcher", Task: "a4"}); r.State != "busy" || !strings.Contains(r.Reason, "busy with sw:B") {
+		t.Fatalf("A while B: %+v", r)
+	}
+}
+
+func raw(refs ...string) config.RoleModels {
+	out := config.RoleModels{}
+	for i, r := range refs {
+		out = append(out, config.RoleModel{Model: r, Priority: i})
+	}
+	return out
+}
+
+func prio(keys ...string) config.RoleModels { return raw(keys...) }
+
+// One model on two harnesses: the harness priority picks where it runs; a harness
+// that is not installed is never used, and a role left with nothing is unavailable.
+func TestHarnessPriority(t *testing.T) {
+	b, ads := newTestBrokerWith(t, func(c *config.Config) {
+		c.Models["p:m"] = config.Model{Harness: map[string]string{"pi": "p/m", "opencode": "p/m"}}
+		c.Models["p:only-pi"] = config.Model{Harness: map[string]string{"pi": "p/only-pi"}}
+		c.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only", Models: prio("p:m")}
+		c.Roles["tester"] = config.Role{Description: "t", Profile: "read-only", Models: prio("p:only-pi")}
+		c.Harnesses["opencode"] = config.HarnessCfg{Priority: -1}
+	})
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	r, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "x"})
+	waitFor(t, "done", func() bool { st, _ := taskState(b, r.TaskID); return st == model.TaskDone })
+	if len(ads["opencode"].specs) != 1 || len(ads["pi"].specs) != 0 {
+		t.Fatalf("opencode has priority: pi=%d opencode=%d", len(ads["pi"].specs), len(ads["opencode"].specs))
+	}
+	// pi is not installed
+	b.mu.Lock()
+	b.installed["pi"] = false
+	b.mu.Unlock()
+	if g := guideRole(t, b, me, "tester"); g.Available || !strings.Contains(g.BusyReason, "installed") {
+		t.Fatalf("pi-only role without pi: %+v", g)
+	}
+	if r, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "y"}); r.State != "denied" {
+		t.Fatalf("pi-only role without pi: %+v", r)
+	}
 }

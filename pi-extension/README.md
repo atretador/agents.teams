@@ -28,6 +28,8 @@ carries the `pi.extensions` manifest, so the directory is a pi package: `pi inst
   wakes an idle session; if it is mid-turn the message is queued (steer: after current tool calls;
   followUp: when the agent would stop). The custom message goes into LLM context as user-visible text.
   The loop is not started in print/json mode (it would keep a one-shot process busy) and is aborted on shutdown.
+- Activity (attached sessions): `agent_start` / `agent_end` send `activity {state: "working"|"idle", model}`,
+  and `model_select` sends the new model, so a local model's capacity counts this session while it runs a turn.
 - `/teams`: `at_status` formatted as text via `ctx.ui.notify` (works in TUI and RPC).
 
 ## Verified (real pi 0.80.2, mock broker, a local model)
