@@ -36,6 +36,12 @@ happened, why, and a suggested change. Items 1, 2, 3 and 4 are fixed in the code
    straight after its first delegation. Suggestion: `poke` the session's tmux pane automatically for task results
    (opt-in), since `poke` already exists.
 
+8. **An engine or broker interruption looks like a normal completion.** A worker stopped mid-fix by a quick engine
+   change (2026-12-07, t-14) ended with its half-written last line ("Fix the assertion:") and the task state
+   `completed`, so the requester cannot tell it from a finished task except by reading the text. Suggestion: mark a
+   task `interrupted` (or `failed` with a note) when the worker process ends without a final answer after a tool
+   result, or when the broker/engine restarts under it, and tell the requester to resume it with `--resume`.
+
 ## Observations on the worker (not broker issues)
 
 - The model did well on mid-size, test-shaped work; the failures above came from the service, not from it.
