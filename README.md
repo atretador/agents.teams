@@ -1,5 +1,8 @@
 # agents.teams
 
+[![CI](https://github.com/atretador/agents.teams/actions/workflows/ci.yml/badge.svg)](https://github.com/atretador/agents.teams/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/atretador/agents.teams)](https://github.com/atretador/agents.teams/releases)
+
 A local broker that lets **Claude Code, pi and opencode** sessions delegate work to
 each other, message each other, and budget the machine's GPU, CPU and RAM between
 them so parallel sessions don't overload it, under rules you control live from a
