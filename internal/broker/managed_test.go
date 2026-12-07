@@ -1,0 +1,149 @@
+package broker
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/atretador/agents.teams/internal/config"
+)
+
+// fakeUnswarm stands in for the unswarm CLI: it records calls and keeps one runtime's status.
+type fakeUnswarm struct {
+	mu       sync.Mutex
+	status   string
+	inflight int    // requests in flight on the runtime
+	queue    string // queue snapshot JSON
+	calls    []string
+}
+
+func (f *fakeUnswarm) run(_ brokerConn, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	call := strings.Join(args, " ")
+	f.calls = append(f.calls, call)
+	switch {
+	case len(args) >= 2 && args[0] == "runtimes" && args[1] == "get":
+		return []byte(fmt.Sprintf(`{"id":"id1","status":"%s","currentCount":%d}`, f.status, f.inflight)), nil
+	case len(args) >= 2 && args[0] == "queue":
+		return []byte(f.queue), nil
+	case len(args) >= 2 && args[0] == "runtimes" && args[1] == "start":
+		f.status = "ready"
+	case len(args) >= 2 && args[0] == "runtimes" && args[1] == "stop":
+		f.status = "stopped"
+	}
+	return nil, nil
+}
+
+func (f *fakeUnswarm) saw(call string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.calls {
+		if c == call {
+			return true
+		}
+	}
+	return false
+}
+
+// A managed model's runtime is started before its worker runs, and stopped once the worker
+// is gone. An unmanaged model never touches the CLI.
+func TestManagedRuntimeStartsAndStops(t *testing.T) {
+	fu := &fakeUnswarm{status: "stopped", queue: `{"processing":[],"waiting":[]}`}
+	old := unswarmRun
+	unswarmRun = fu.run
+	t.Cleanup(func() { unswarmRun = old })
+
+	b, _ := newTestBrokerWith(t, func(c *config.Config) {
+		c.Brokers = map[string]config.Broker{"gpu": {Type: "unswarm", URL: "http://x:1", IdleStop: "20ms"}}
+		c.Classes["mg"] = "local"
+		c.Providers["mg"] = config.Provider{Type: "local"}
+		c.Models["mg:A"] = config.Model{Harness: map[string]string{"pi": "mg/A"},
+			Managed: &config.Managed{Broker: "gpu"}}
+		c.Models["plain:B"] = config.Model{Harness: map[string]string{"pi": "plain/B"}}
+		c.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only", Models: config.RoleModels{{Model: "mg:A", Harness: "pi"}}}
+		c.Roles["tester"] = config.Role{Description: "t", Profile: "read-only", Models: config.RoleModels{{Model: "plain:B", Harness: "pi"}}}
+	})
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+
+	r, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "a"})
+	if r.State != "running" {
+		t.Fatalf("managed worker did not start: %+v", r)
+	}
+	waitFor(t, "runtime started", func() bool { return fu.saw("runtimes start A") })
+
+	// the worker finishes and exits: nothing else occupies the model, so the runtime is stopped
+	waitFor(t, "runtime stopped", func() bool { return fu.saw("runtimes stop A") })
+
+	before := len(fu.calls)
+	if r2, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "b"}); r2.State != "running" {
+		t.Fatalf("unmanaged worker: %+v", r2)
+	}
+	for _, c := range fu.calls[before:] {
+		if strings.Contains(c, "runtimes start A") {
+			t.Fatalf("unmanaged model touched the managed runtime: %q", c)
+		}
+	}
+}
+
+func TestBrokerKeyStoredPrivately(t *testing.T) {
+	t.Setenv("AT_CONFIG_DIR", t.TempDir())
+	b, _ := newTestBrokerWith(t, func(c *config.Config) {
+		c.Brokers = map[string]config.Broker{"gpu": {Type: "unswarm"}, "other": {Type: "unswarm"}}
+	})
+	if err := b.BrokerSetKey("gpu", "  secret-key  "); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(brokerKeyPath("gpu"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file mode %v, want 0600", fi.Mode().Perm())
+	}
+	if got := readBrokerKey("gpu"); got != "secret-key" {
+		t.Fatalf("read %q", got)
+	}
+	info := b.BrokersGet()
+	if strings.Contains(fmt.Sprint(info), "secret-key") || len(info) != 2 || !info[0].KeySet || info[1].KeySet {
+		t.Fatalf("info %+v must report only gpu's key as set, without showing it", info)
+	}
+	if err := b.BrokerSetKey("../evil", "x"); err == nil {
+		t.Fatal("path-like broker name accepted")
+	}
+	if err := b.BrokerSetKey("gpu", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(brokerKeyPath("gpu")); !os.IsNotExist(err) {
+		t.Fatalf("empty key should remove the file, stat err %v", err)
+	}
+}
+
+// A runtime with a request in flight or a queued request on the server is left running until the
+// server is idle, even when no worker of ours uses it.
+func TestStopWaitsForServerIdle(t *testing.T) {
+	fu := &fakeUnswarm{status: "ready", inflight: 1, queue: `{"processing":[],"waiting":[]}`}
+	c := brokerConn{Name: "gpu", Type: "unswarm"}
+	old := unswarmRun
+	unswarmRun = fu.run
+	t.Cleanup(func() { unswarmRun = old })
+	why, _ := unswarmInUse(c, "A")
+	if !strings.Contains(why, "in flight") {
+		t.Fatalf("in flight: %q", why)
+	}
+	fu.inflight = 0
+	fu.queue = `{"processing":[],"waiting":[{"runtimeId":"id1"}]}`
+	if why, _ = unswarmInUse(c, "A"); !strings.Contains(why, "queued") {
+		t.Fatalf("queued for it: %q", why)
+	}
+	fu.queue = `{"processing":[{"runtimeId":"other"}],"waiting":[{"runtimeId":"other"}]}`
+	if why, _ = unswarmInUse(c, "A"); why != "" {
+		t.Fatalf("other runtime's work must not block: %q", why)
+	}
+	fu.queue = `{"processing":[],"waiting":[{"runtimeId":""}]}`
+	if why, _ = unswarmInUse(c, "A"); !strings.Contains(why, "queued") {
+		t.Fatalf("unassigned queued entry: %q", why)
+	}
+}

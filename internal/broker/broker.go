@@ -75,6 +75,7 @@ type Broker struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	bg     sync.WaitGroup // background runtime stops (managed.go); Close waits for them
 }
 
 const ringSize = 5000
@@ -116,6 +117,7 @@ const budgetGrace = 5 * time.Minute
 
 func (b *Broker) Close() {
 	b.cancel()
+	defer b.bg.Wait() // a pending runtime stop sees the cancel and returns; none runs the CLI after Close
 	b.mu.Lock()
 	b.closing = true // workers exiting now are the shutdown, not their tasks failing: they resume on the next start
 	var ws []adapter.Worker

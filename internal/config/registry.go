@@ -49,6 +49,16 @@ type Model struct {
 	AutoLease *bool  `toml:"auto_lease,omitempty" json:"auto_lease,omitempty"`
 	Attached  string `toml:"attached,omitempty" json:"attached,omitempty"` // your own sessions on it count: never | working (default) | always
 	Note      string `toml:"note,omitempty" json:"note,omitempty"`
+	// Managed lets the broker load the model's runtime before a worker starts and stop it when the
+	// last worker on it is gone. Nil = the broker does not touch the runtime.
+	Managed *Managed `toml:"managed,omitempty" json:"managed,omitempty"`
+}
+
+// Managed names a local model's runtime and the [brokers] entry that runs it. The broker's address
+// and key come from that entry.
+type Managed struct {
+	Broker  string `toml:"broker" json:"broker"`
+	Runtime string `toml:"runtime,omitempty" json:"runtime,omitempty"` // empty = the model's own name
 }
 
 // LeaseUses is what a busy worker on the model holds automatically: Uses, unless auto_lease is off.

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/atretador/agents.teams/internal/broker"
+	"github.com/atretador/agents.teams/internal/config"
 )
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -218,7 +219,7 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 	// user-only methods
 	if err := userOnly(caller); err != nil {
 		switch method {
-		case "approval.list", "approval.decide", "master.set", "pause.set", "config.get", "config.put", "config.set", "export":
+		case "approval.list", "approval.decide", "master.set", "pause.set", "config.get", "config.put", "config.set", "export", "managed.status", "brokers.get", "brokers.runtimes", "brokers.key.set", "brokers.test":
 			return nil, err
 		}
 	}
@@ -273,6 +274,47 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 		}
 		c, err := b.ConfigSet(p.Path, p.Value)
 		return map[string]any{"config": c}, err
+	case "managed.status":
+		p, err := decode[struct {
+			Broker  string `json:"broker"`
+			Runtime string `json:"runtime"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		st, err := b.ManagedCheck(p.Broker, p.Runtime)
+		return map[string]any{"status": st}, err
+	case "brokers.get":
+		return map[string]any{"brokers": b.BrokersGet()}, nil
+	case "brokers.key.set":
+		p, err := decode[struct {
+			Name string `json:"name"`
+			Key  string `json:"key"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return nil, b.BrokerSetKey(p.Name, p.Key)
+	case "brokers.runtimes":
+		p, err := decode[struct {
+			Name   string         `json:"name"`
+			Broker *config.Broker `json:"broker"` // unsaved settings to use instead of the saved entry
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		rts, err := b.BrokerRuntimes(p.Name, p.Broker)
+		return map[string]any{"runtimes": rts}, err
+	case "brokers.test":
+		p, err := decode[struct {
+			Name   string         `json:"name"`
+			Broker *config.Broker `json:"broker"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		out, err := b.BrokerTest(p.Name, p.Broker)
+		return map[string]any{"output": out}, err
 	case "export":
 		p, err := decode[struct {
 			Since string   `json:"since"`

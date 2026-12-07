@@ -305,6 +305,11 @@ func (b *Broker) syncModelLeasesLocked(a *agentRT) {
 		a.modelLeases = nil
 		go b.schedule()
 	}
+	// A managed model's runtime is stopped when its occupancy ends, whether or not it held leases.
+	if a.occupied && !want {
+		b.unloadIfIdleLocked(a.modelEntry)
+	}
+	a.occupied = want
 }
 
 // ruleRoomLocked checks a policy rule's max_concurrent and max_per_hour for one more

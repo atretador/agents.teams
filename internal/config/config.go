@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,9 +31,37 @@ type Config struct {
 	Retention  Retention             `toml:"retention" json:"retention"`
 	Notify     Notify                `toml:"notify" json:"notify"`
 	Workers    Workers               `toml:"workers" json:"workers"`
-	Discovered map[string]ProvInfo   `toml:"-" json:"discovered,omitempty"` // providers found in pi's models.json, read-only
-	Installed  map[string]bool       `toml:"-" json:"installed,omitempty"`  // harness -> its binary is on PATH, read-only
+	Discovered map[string]ProvInfo   `toml:"-" json:"discovered,omitempty"`              // providers found in pi's models.json, read-only
+	Installed  map[string]bool       `toml:"-" json:"installed,omitempty"`               // harness -> its binary is on PATH, read-only
+	Brokers    map[string]Broker     `toml:"brokers,omitempty" json:"brokers,omitempty"` // model-runtime servers that start and stop local models; API keys are kept apart (see broker/managed.go)
 }
+
+// BrokerTypes are the kinds of model-runtime server a broker entry can talk to.
+var BrokerTypes = []string{"unswarm"}
+
+// Broker is a server that loads and unloads local models. Empty URL = the backend CLI's own address.
+type Broker struct {
+	Type string `toml:"type" json:"type"`
+	URL  string `toml:"url,omitempty" json:"url,omitempty"`
+	// IdleStop is how long a runtime must stay unused (no worker, no request, nothing queued)
+	// before the broker stops it. Empty = DefaultIdleStop.
+	IdleStop string `toml:"idle_stop,omitempty" json:"idle_stop,omitempty"`
+}
+
+const DefaultIdleStop = 2 * time.Minute
+
+// IdleStopDur is the broker's idle-stop delay.
+func (b Broker) IdleStopDur() time.Duration {
+	if d, err := time.ParseDuration(b.IdleStop); err == nil && d >= 0 {
+		return d
+	}
+	return DefaultIdleStop
+}
+
+var brokerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// ValidBrokerName reports whether a broker name is safe to use as a key-file name.
+func ValidBrokerName(n string) bool { return brokerName.MatchString(n) }
 
 type Server struct {
 	Listen string `toml:"listen" json:"listen"`
@@ -226,7 +256,26 @@ func Default() *Config {
 		Notify:    Notify{Desktop: true, AgentsAway: "never"},
 		Workers:   Workers{IdleTimeout: "15m"},
 	}
+	if g := memGiB(); g > 0 {
+		c.Resources["ram"] = Resource{Kind: "counted", Total: g, Unit: "GiB", Note: "system memory"}
+	}
 	return c
+}
+
+// memGiB is this machine's RAM in whole GiB (Linux /proc/meminfo); 0 when unknown.
+func memGiB() int {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == "MemTotal:" {
+			var kb int
+			fmt.Sscan(f[1], &kb)
+			return kb / (1 << 20)
+		}
+	}
+	return 0
 }
 
 // Load reads the config file, writing the default first if it does not exist.
@@ -331,6 +380,25 @@ func (c *Config) fill() {
 }
 
 func (c *Config) Validate() error {
+	for n, br := range c.Brokers {
+		if !ValidBrokerName(n) {
+			return fmt.Errorf("brokers.%q: name may only use letters, digits, . _ -", n)
+		}
+		if d, err := time.ParseDuration(br.IdleStop); br.IdleStop != "" && (err != nil || d < 0) {
+			return fmt.Errorf("brokers.%s: idle_stop must be a duration like 2m, got %q", n, br.IdleStop)
+		}
+		if !slices.Contains(BrokerTypes, br.Type) {
+			return fmt.Errorf("brokers.%s: type must be one of %v, got %q", n, BrokerTypes, br.Type)
+		}
+	}
+	for k, m := range c.Models {
+		if m.Managed == nil {
+			continue
+		}
+		if _, ok := c.Brokers[m.Managed.Broker]; !ok {
+			return fmt.Errorf("models.%q: managed broker %q is not defined under [brokers]", k, m.Managed.Broker)
+		}
+	}
 	if _, err := time.ParseDuration(c.Policy.AskTimeout); err != nil {
 		return fmt.Errorf("policy.ask_timeout: %v", err)
 	}

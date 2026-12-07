@@ -45,6 +45,7 @@ type agentRT struct {
 	workerQs     map[string]string // our question id -> worker question id
 	modelEntry   string            // registry name or "harness:model" this agent runs on
 	modelLeases  []string          // leases held for its model's capacity (see capacity.go)
+	occupied     bool              // last known occupancy of its model (see syncModelLeasesLocked)
 }
 
 func pidAlive(pid int) bool {
@@ -134,6 +135,7 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 		held[id] = true
 	}
 	a.modelLeases = nil
+	b.unloadIfIdleLocked(a.modelEntry)
 	for _, l := range b.leases.ReleaseFor(a.ID) {
 		b.emit("lease.released", a.ID, "", "", l)
 		if !held[l.ID] { // model capacity comes and goes with every worker: not worth an #ops post
@@ -199,6 +201,10 @@ func (b *Broker) startWorker(taskID string) {
 
 	var lastErr error
 	for i, cand := range cands {
+		if err := b.ensureModel(cand); err != nil { // a managed runtime must be up before its worker starts
+			lastErr = err
+			continue
+		}
 		b.mu.Lock()
 		var leases []string
 		if i == 0 && hasRes && cand == res.entry {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDefaultRoundTrip(t *testing.T) {
@@ -169,5 +170,43 @@ func TestAutoLeaseUses(t *testing.T) {
 		if got := len(tc.m.LeaseUses()); got != tc.want {
 			t.Errorf("%s: %d uses, want %d", name, got, tc.want)
 		}
+	}
+}
+
+func TestValidateBrokers(t *testing.T) {
+	c := Default()
+	c.Brokers = map[string]Broker{"gpu": {Type: "unswarm"}}
+	c.Models["local:m"] = Model{Harness: map[string]string{"pi": "x"}, Managed: &Managed{Broker: "gpu", Runtime: "rt"}}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c.Models["local:m"] = Model{Harness: map[string]string{"pi": "x"}, Managed: &Managed{Broker: "nope", Runtime: "rt"}}
+	if c.Validate() == nil {
+		t.Fatal("undefined broker accepted")
+	}
+	c.Models["local:m"] = Model{Harness: map[string]string{"pi": "x"}, Managed: &Managed{Broker: "gpu"}} // runtime defaults to the model name
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	delete(c.Models, "local:m")
+	c.Brokers["../x"] = Broker{Type: "unswarm"}
+	if c.Validate() == nil {
+		t.Fatal("bad broker name accepted")
+	}
+	delete(c.Brokers, "../x")
+	c.Brokers["a"] = Broker{Type: "bogus"}
+	if c.Validate() == nil {
+		t.Fatal("bad broker type accepted")
+	}
+}
+
+func TestBrokerIdleStop(t *testing.T) {
+	if (Broker{}).IdleStopDur() != 2*time.Minute || (Broker{IdleStop: "30s"}).IdleStopDur() != 30*time.Second {
+		t.Fatal("idle stop default or parse wrong")
+	}
+	c := Default()
+	c.Brokers = map[string]Broker{"gpu": {Type: "unswarm", IdleStop: "soon"}}
+	if c.Validate() == nil {
+		t.Fatal("bad idle_stop accepted")
 	}
 }

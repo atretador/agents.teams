@@ -5,7 +5,7 @@ let draft = null, base = '', tab = 'grants', error = '', root = null, body = nul
 const PROFILES = ['read-only', 'read-web', 'shell', 'edit-worktree', 'full'];
 const CLASSES = ['local', 'cloud', 'claude'];
 const VERBS = ['delegate', 'create_task', 'message', 'ask_user'];
-const SAVE_PATHS = ['policy.ask_timeout', 'policy.max_depth', 'policy.max_hops', 'policy.rules', 'classes', 'limits', 'harnesses', 'providers', 'models', 'roles', 'grants',
+const SAVE_PATHS = ['policy.ask_timeout', 'policy.max_depth', 'policy.max_hops', 'policy.rules', 'classes', 'limits', 'harnesses', 'providers', 'brokers', 'models', 'roles', 'grants',
   'guidance', 'resources', 'retention', 'notify', 'workers'];
 const get = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
 
@@ -23,7 +23,10 @@ function normalize(c) {
     if (m.uses) for (const [r, v] of Object.entries(m.uses)) if (!(v > 0)) delete m.uses[r];
     if (!m.uses || !Object.keys(m.uses).length) delete m.uses;
     if (m.auto_lease !== false) delete m.auto_lease; // on is the default; only "off" is stored
+    if (m.managed && !m.managed.runtime) delete m.managed.runtime; // empty = the model's own name
   }
+  if (!Object.keys(o.brokers || {}).length) delete o.brokers;
+  for (const b of Object.values(o.brokers || {})) { if (!b.url) delete b.url; if (!b.idle_stop) delete b.idle_stop; } // empty = the CLI's own address / 2m
   for (const p of Object.values(o.providers || {})) {
     for (const k of ['type', 'note']) if (!p[k]) delete p[k];
     if (!p.limit) delete p.limit;
@@ -45,7 +48,7 @@ export function settings(r, same) {
   else if (!dirty() && canon(normalize(state.config)) !== base) { reset(); same = false; }
   if (same && body && root.contains(body)) { updateBar(); return; }
   clear(r,
-    h('div', { class: 'tabs' }, [['grants', 'Grants'], ['policy', 'Policy rules'], ['roles', 'Roles'], ['models', 'Models'], ['limits', 'Limits & resources'], ['guidance', 'Guidance'], ['raw', 'Raw TOML']]
+    h('div', { class: 'tabs' }, [['grants', 'Grants'], ['policy', 'Policy rules'], ['roles', 'Roles'], ['models', 'Models'], ['brokers', 'Brokers'], ['limits', 'Limits & resources'], ['guidance', 'Guidance'], ['raw', 'Raw TOML']]
       .map(([k, l]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { tab = k; error = ''; render(); } }, l))),
     body = h('div'),
     bar = h('div', { class: 'savebar' }));
@@ -54,8 +57,8 @@ export function settings(r, same) {
 
 function render() {
   if (!root) return;
-  root.querySelectorAll('.tabs button').forEach((b, i) => b.classList.toggle('on', ['grants', 'policy', 'roles', 'models', 'limits', 'guidance', 'raw'][i] === tab));
-  const views = { grants, policy, roles, models, limits, guidance, raw };
+  root.querySelectorAll('.tabs button').forEach((b, i) => b.classList.toggle('on', ['grants', 'policy', 'roles', 'models', 'brokers', 'limits', 'guidance', 'raw'][i] === tab));
+  const views = { grants, policy, roles, models, brokers, limits, guidance, raw };
   const sc = root.scrollTop;
   clear(body, views[tab]());
   updateBar();
@@ -75,7 +78,11 @@ function updateBar() {
 async function save() {
   const nd = normalize(draft), nb = normalize(state.config);
   error = '';
-  for (const p of SAVE_PATHS) {
+  // a model can only name a broker that exists: brokers go first, unless one is being removed
+  // (then the models that used it must be saved first)
+  const removing = Object.keys(nb.brokers || {}).some(n => !nd.brokers?.[n]);
+  const order = removing ? SAVE_PATHS.filter(p => p !== 'brokers').flatMap(p => p === 'models' ? ['models', 'brokers'] : [p]) : SAVE_PATHS;
+  for (const p of order) {
     if (canon(get(nd, p)) === canon(get(nb, p))) continue;
     try {
       const r = await rpc('config.set', { path: p, value: get(nd, p) });
@@ -325,7 +332,49 @@ function leaseDialog(key, m) {
   document.body.append(dlg); dlg.showModal();
 }
 
-function modelRow(key, m, cols) {
+// ---- broker-managed local models: the broker starts the runtime before a worker uses the model
+// and stops it when the last worker is gone. Only local models can be managed.
+function brokerCell(key, m) {
+  const names = Object.keys(draft.brokers || {}), on = !!m.managed;
+  if (!on && !names.length) return h('span', { class: 'dim', title: 'Add a broker on the Brokers tab first' }, 'none defined');
+  const dflt = key.slice(key.indexOf(':') + 1);
+  const toggle = h('span', { class: 'switch lease-toggle' + (on ? ' on' : ''), role: 'switch', 'aria-checked': String(on),
+    title: on ? 'Managed: started before a worker uses it, stopped when idle' : 'Not managed',
+    onclick: () => { if (on) { delete m.managed; bump(); render(); } else { m.managed = { broker: names[0] }; bump(); render(); managedDialog(key, m); } } },
+    icon('lock', 14), h('span', { class: 'track' }));
+  const cog = h('button', { class: 'small', title: on ? 'Broker and runtime' : 'Turn on to edit', disabled: !on, onclick: () => managedDialog(key, m) }, icon('cog', 14));
+  return h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, toggle, cog,
+    on && h('span', { class: 'dim mono' }, m.managed.broker + ' · ' + (m.managed.runtime || dflt)));
+}
+// broker and runtime for one model; the runtime is picked from the broker's own list
+function managedDialog(key, m) {
+  const dflt = key.slice(key.indexOf(':') + 1), names = Object.keys(draft.brokers || {});
+  const list = h('div', { class: 'rtlist' }), out = h('div', { class: 'sub' });
+  const row = (label, val, status) => h('label', { class: 'row', style: { gap: '8px', padding: '3px 0' } },
+    h('input', { type: 'radio', name: 'rt', checked: (m.managed.runtime || '') === val, onchange: () => { m.managed.runtime = val; bump(); } }),
+    h('span', { class: 'mono' }, label), status && h('span', { class: 'dim' }, status));
+  const loadList = () => {
+    clear(list, row('default (' + dflt + ')', '', '')); out.textContent = 'loading runtimes…';
+    rpc('brokers.runtimes', { name: m.managed.broker, broker: draft.brokers?.[m.managed.broker] }).then(r => {
+      out.textContent = r.runtimes.length ? '' : 'The broker lists no runtimes.';
+      const cur = m.managed.runtime;
+      if (cur && !r.runtimes.some(x => x.name === cur)) list.append(row(cur, cur, 'not on the broker'));
+      for (const x of r.runtimes) list.append(row(x.name, x.name, x.status));
+    }, e => { out.textContent = e.message; });
+  };
+  const brokerSel = h('select', { onchange: e => { m.managed.broker = e.target.value; m.managed.runtime = ''; bump(); loadList(); } },
+    names.map(n => h('option', { value: n, selected: m.managed.broker === n }, n)),
+    !names.includes(m.managed.broker) && h('option', { value: m.managed.broker, selected: true }, m.managed.broker + ' (missing)'));
+  const dlg = h('dialog', null,
+    h('h2', null, 'Broker-managed: ' + key),
+    h('p', { class: 'lede' }, 'The broker starts this model\'s runtime before a worker uses it, checks it is ready, and stops it when the last worker is gone.'),
+    field('Broker', brokerSel), field('Runtime', list, 'Default = a runtime named like the model.'), out,
+    h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '12px' } }, h('button', { class: 'primary', onclick: () => dlg.close() }, 'Done')));
+  dlg.addEventListener('close', () => { dlg.remove(); render(); });
+  document.body.append(dlg); dlg.showModal(); loadList();
+}
+
+function modelRow(key, m, cols, provType) {
   const name = key.slice(key.indexOf(':') + 1), prov = key.slice(0, key.indexOf(':'));
   m.harness ||= {};
   const cell = x => {
@@ -342,6 +391,7 @@ function modelRow(key, m, cols) {
     h('td', null, num(m, 'limit', { style: { width: '64px' }, placeholder: '∞' })),
     cols.map(cell),
     h('td', null, leaseCell(key, m)),
+    h('td', null, (m.type || provType) === 'local' ? brokerCell(key, m) : h('span', { class: 'dim' }, '—')),
     h('td', null, usage(resOf('model:' + key)) || h('span', { class: 'dim' }, m.limit ? '0/' + m.limit : '—')),
     h('td', { class: 'dim' }, used.join(', ') || '—'),
     h('td', null, btn('✕', () => {
@@ -370,13 +420,80 @@ function providerCard(p, keys, cols) {
       lf('Paused by', h('input', { type: 'text', value: (pv.blocked_by || []).join(', '), placeholder: 'none', style: { width: '90px' },
         oninput: e => { pv.blocked_by = e.target.value.split(',').map(x => x.trim()).filter(Boolean); bump(); } }), 'exclusive leases, e.g. gpu')),
     keys.length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
-      h('thead', null, h('tr', null, ['model', 'type', 'limit', ...cols.map(x => x + ' (name it uses)'), 'auto-lease', 'now', 'roles', ''].map(x => h('th', null, x)))),
-      h('tbody', null, keys.map(k => modelRow(k, draft.models[k], cols))))) : h('div', { class: 'empty' }, 'No models yet.'),
+      h('thead', null, h('tr', null, ['model', 'type', 'limit', ...cols.map(x => x + ' (name it uses)'), 'auto-lease', 'broker', 'now', 'roles', ''].map(x => h('th', null, x)))),
+      h('tbody', null, keys.map(k => modelRow(k, draft.models[k], cols, pv.type))))) : h('div', { class: 'empty' }, 'No models yet.'),
     h('div', { class: 'row', style: { marginTop: '8px' } }, addIn, h('button', { onclick: () => {
       const n = addIn.value.trim(), k = p + ':' + n; if (!n || draft.models[k]) return;
       const first = harnessOrder()[0] || 'pi';
       draft.models[k] = { harness: { [first]: `${p}/${n}` } }; render();
     } }, 'Add model')));
+}
+
+// ---- brokers tab: servers that load and unload local models. Address is saved with the Save bar;
+// the key is write-only and saved on its own (never sent back, only whether one is stored)
+let brokerKeys = null;
+function loadBrokerKeys() {
+  rpc('brokers.get').then(r => { brokerKeys = Object.fromEntries(r.brokers.map(x => [x.name, x.key_set])); render(); }, () => { brokerKeys = {}; render(); });
+}
+function brokerDialog(name) {
+  const br = draft.brokers[name];
+  const keyIn = h('input', { type: 'password', autocomplete: 'off', style: { width: '240px' },
+    placeholder: brokerKeys[name] ? 'stored: type to replace' : 'API key (empty = the CLI\'s own)' });
+  const out = h('span', { class: 'sub' });
+  const setKey = async key => {
+    try { await rpc('brokers.key.set', { name, key }); toast(key ? 'Key saved' : 'Key removed'); loadBrokerKeys(); dlg.close(); }
+    catch (e) { out.textContent = e.message; }
+  };
+  const saveKey = h('button', { class: 'small', disabled: true, onclick: () => setKey(keyIn.value.trim()) }, 'Save key');
+  keyIn.oninput = () => { saveKey.disabled = !keyIn.value.trim(); };
+  const dlg = h('dialog', null,
+    h('h2', null, 'Broker: ' + name),
+    field('Type', sel(br, 'type', BROKER_TYPES)),
+    field('Address', text(br, 'url', { placeholder: 'empty = the CLI\'s default address', style: { width: '300px' } }), 'Saved with Save changes on the page; Test uses what is typed here.'),
+    field('Stop when idle', text(br, 'idle_stop', { placeholder: '2m', style: { width: '90px' } }),
+      'A runtime is stopped once nothing uses it (no worker, no request, nothing queued) for this long. Checked, waited, checked again; busy at either check starts over. e.g. 30s, 2m, 10m.'),
+    field('API key', h('div', { class: 'row', style: { gap: '6px' } }, keyIn, saveKey,
+      brokerKeys[name] ? h('button', { class: 'small danger', onclick: () => { if (confirm('Remove the stored key for ' + name + '?')) setKey(''); } }, 'Remove key') : null),
+      brokerKeys[name] ? 'A key is stored in the config folder (mode 0600) and never shown. Saved at once.' : 'No key stored.'),
+    h('div', { class: 'row', style: { gap: '10px', marginTop: '8px' } },
+      h('button', { onclick: async () => {
+        out.textContent = 'testing…';
+        try { const r = await rpc('brokers.test', { name, broker: br }); out.textContent = r.output.replace(/\s+/g, ' ') || 'ok'; }
+        catch (e) { out.textContent = e.message; }
+      } }, 'Test connection'), out),
+    h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '12px' } }, h('button', { class: 'primary', onclick: () => dlg.close() }, 'Done')));
+  dlg.addEventListener('close', () => { dlg.remove(); render(); });
+  document.body.append(dlg); dlg.showModal();
+}
+const BROKER_TYPES = ['unswarm'];
+function brokers() {
+  if (!brokerKeys) { brokerKeys = {}; loadBrokerKeys(); }
+  const bs = draft.brokers ||= {}, addIn = h('input', { type: 'text', placeholder: 'name, e.g. gpu-box' });
+  const usedBy = n => Object.keys(draft.models).filter(k => draft.models[k].managed?.broker === n);
+  return h('div', null,
+    h('p', { class: 'lede' }, 'A broker is a server that loads and unloads local models. On the Models tab, switch a local model to managed and pick a broker: its runtime is started and health-checked before a worker uses it, and stopped when the last worker is done.'),
+    Object.keys(bs).length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
+      h('thead', null, h('tr', null, ['name', 'type', 'address', 'stop when idle', 'key', 'models', ''].map(x => h('th', null, x)))),
+      h('tbody', null, Object.keys(bs).sort().map(n => {
+        const u = usedBy(n);
+        return h('tr', null,
+          h('td', { class: 'mono' }, n), h('td', null, bs[n].type), h('td', { class: 'dim mono' }, bs[n].url || 'CLI default'), h('td', { class: 'dim' }, bs[n].idle_stop || '2m'),
+          h('td', null, brokerKeys[n] ? h('span', { class: 'tag' }, 'key stored') : h('span', { class: 'dim' }, '—')),
+          h('td', { class: 'dim' }, u.join(', ') || '—'),
+          h('td', null, h('div', { class: 'row', style: { gap: '4px', flexWrap: 'nowrap' } },
+            h('button', { class: 'small', title: 'Edit', onclick: () => brokerDialog(n) }, icon('cog', 14)),
+            btn('✕', () => {
+              if (u.length && !confirm(n + ' manages ' + u.join(', ') + '. Removing it switches them back to unmanaged.')) return;
+              for (const k of u) delete draft.models[k].managed;
+              delete bs[n]; bump(); render();
+            }, 'danger'))));
+      })))) : h('div', { class: 'empty' }, 'No brokers yet.'),
+    h('div', { class: 'row', style: { marginTop: '8px' } }, addIn, h('button', { onclick: () => {
+      const n = addIn.value.trim();
+      if (!n || bs[n]) return;
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n)) { toast('Name: letters, digits, . _ - only'); return; }
+      bs[n] = { type: BROKER_TYPES[0] }; bump(); render(); brokerDialog(n);
+    } }, 'Add broker')));
 }
 
 function models() {
