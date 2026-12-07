@@ -399,7 +399,11 @@ func (b *Broker) pump(id string, w adapter.Worker) {
 			a.Turns++
 			b.saveAgent(a)
 			b.setStateLocked(a, "idle")
-			if t != nil {
+			if t != nil && ev.IsError && a.pendingIn == 0 && t.State != model.TaskDone && a.budgetPhase != "status" {
+				// the backend ended the turn with an error (a device budget, a provider failure): that is a failed task, not a completed one
+				t.Result = ev.Text
+				b.finishTaskLocked(t, "failed", ev.Text)
+			} else if t != nil {
 				b.turnEndedLocked(a, t, ev.Text, w)
 			}
 		case adapter.EvQuestion:

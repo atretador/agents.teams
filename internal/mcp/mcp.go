@@ -149,6 +149,12 @@ func (s *server) ensureIdentity(ctx context.Context) error {
 	return nil
 }
 
+// lostIdentity reports that the broker no longer knows the agent id this shim registered with (it restarted).
+func lostIdentity(err error) bool {
+	m := err.Error()
+	return strings.Contains(m, "unknown or exited agent") || strings.Contains(m, "register first")
+}
+
 func (s *server) send(v any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -192,6 +198,16 @@ func (s *server) callTool(ctx context.Context, name string, args map[string]any)
 	cctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	raw, err := s.c.Call(cctx, t.method, args, nil)
+	if err != nil && lostIdentity(err) && os.Getenv("AT_AGENT_ID") == "" {
+		// The broker restarted and forgot this session: register again and retry the call once.
+		s.mu.Lock()
+		s.agentID = ""
+		s.c.Agent = ""
+		s.mu.Unlock()
+		if rerr := s.ensureIdentity(ctx); rerr == nil {
+			raw, err = s.c.Call(cctx, t.method, args, nil)
+		}
+	}
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
