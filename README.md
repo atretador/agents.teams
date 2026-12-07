@@ -1,8 +1,9 @@
 # agents.teams
 
 A local broker that lets **Claude Code, pi and opencode** sessions delegate work to
-each other, message each other, and share the machine's GPU, CPU and RAM, under rules
-you control live from a CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/agents.away).
+each other, message each other, and budget the machine's GPU, CPU and RAM between
+them so parallel sessions don't overload it, under rules you control live from a
+CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/agents.away).
 
 - **Any direction:** a pi session can hand implementation to a Claude worker,
   Claude can dispatch local-model explorers on pi, opencode workers can be
@@ -17,10 +18,11 @@ you control live from a CLI and a web dashboard. Sibling of [agents.away](https:
   - There is a master off switch.
   - Requests that need approval pop a desktop notification with Allow / Block /
     Always allow buttons.
-- **Shared resources:** GPU, CPU-thread and RAM leases, so parallel sessions
-  stop piling builds and test runs onto the same machine
-  ([Leases](#leases-sharing-the-machine)). A whole-GPU lease holds back
-  local-model workers until it is released.
+- **Resource budgets:** before heavy work (a build, a test run, a local model)
+  an agent reserves GPU, CPU threads and RAM with a lease. If the machine is
+  full it waits or takes less, so ten sessions no longer start ten test suites
+  and OOM the host ([Leases](#leases-budgeting-the-machine)). A whole-GPU lease
+  holds back local-model workers until it is released.
 - **Dashboard:** a kanban board where each card is a task with its own thread.
   It also shows live transcripts, `#ops`, the lease bars, approvals and all
   settings.
@@ -117,7 +119,7 @@ broker waits `idle_stop`, checks again, and stops it. API keys are stored per
 broker in `~/.config/agents-teams/brokers/<name>.key` (mode 0600), never in
 `config.toml` and never sent back to the dashboard.
 
-## Leases: sharing the machine
+## Leases: budgeting the machine
 
 The problem this exists for: several agent sessions work on the same machine at
 once, and each one decides on its own to run the test suite, a big

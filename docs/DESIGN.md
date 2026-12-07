@@ -3,8 +3,9 @@
 Status: draft v0.1 (2026-11-26). Sibling project of [agents.away](https://github.com/atretador/agents.away).
 
 agents.teams is a local broker that lets Claude Code, pi and opencode sessions
-delegate work to each other, talk to each other, and share the machine's GPU and
-CPU, under rules the user controls live from a CLI and a web dashboard.
+delegate work to each other, talk to each other, and budget the machine's GPU, CPU
+and RAM between them so parallel sessions don't overload it, under rules the user
+controls live from a CLI and a web dashboard.
 
 ## 1. Goals
 
@@ -17,7 +18,7 @@ CPU, under rules the user controls live from a CLI and a web dashboard.
   off switch, concurrency limits and budgets, editable live.
 - Approval requests reach the user as desktop notifications (Allow | Block), and
   through agents.away on the phone when away.
-- Sessions coordinate shared resources (GPU, VRAM, CPU threads) through leases.
+- Sessions budget the machine's resources (GPU, VRAM, CPU threads, RAM) through leases, so they queue or scale down instead of overloading the host.
 - A dashboard shows a kanban board of tasks, each with its thread, live
   transcripts, the `#ops` channel, leases and policy.
 
