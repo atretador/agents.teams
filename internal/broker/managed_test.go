@@ -147,3 +147,32 @@ func TestStopWaitsForServerIdle(t *testing.T) {
 		t.Fatalf("unassigned queued entry: %q", why)
 	}
 }
+
+// An attached session whose process is still alive keeps its agent id across a broker restart,
+// so its MCP shim does not start getting "unknown or exited agent".
+func TestAttachedAgentSurvivesRestart(t *testing.T) {
+	b, _ := newTestBrokerWith(t, nil)
+	live, err := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj", Pid: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead, err := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj2", Pid: 2147483000}) // no such process
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	delete(b.agents, live) // what a restart does: the in-memory registry starts empty
+	delete(b.agents, dead)
+	b.mu.Unlock()
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if a := b.agents[live]; a == nil || a.State == "exited" || a.Pid != os.Getpid() {
+		t.Fatalf("live attached agent not restored: %+v", a)
+	}
+	if b.agents[dead] != nil {
+		t.Fatalf("agent whose process is gone was restored")
+	}
+}

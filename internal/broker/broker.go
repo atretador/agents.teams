@@ -137,8 +137,19 @@ func (b *Broker) load() error {
 	sessions := map[string]string{} // agent id -> harness session id, from the stored agent records
 	if err := b.st.All("agent", func(d []byte) error {
 		var a model.Agent
-		if json.Unmarshal(d, &a) == nil && a.Session != "" {
+		if json.Unmarshal(d, &a) != nil {
+			return nil
+		}
+		if a.Session != "" {
 			sessions[a.ID] = a.Session
+		}
+		// An attached session whose process outlived the broker keeps its id: its MCP shim or
+		// extension registered once and would otherwise be told "unknown agent" on every call.
+		if a.Kind == "attached" && a.State != "exited" && a.Pid > 0 && pidAlive(a.Pid) {
+			rt := &agentRT{Agent: a, lastActive: now, inboxCursor: b.seq}
+			rt.modelEntry = a.Harness + ":" + a.Model
+			rt.Class = b.classOf(rt.modelEntry)
+			b.agents[a.ID] = rt
 		}
 		return nil
 	}); err != nil {
