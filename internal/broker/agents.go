@@ -456,6 +456,12 @@ func (b *Broker) turnEndedLocked(a *agentRT, t *model.Task, text string, w adapt
 	if t.State == model.TaskDone {
 		return
 	}
+	if a.budgetPhase == "extend" { // its late status answer arrives while the requester still decides: record it, do not finish
+		t.Result = text
+		a.budgetStatus = firstNonEmpty(text, a.budgetStatus)
+		b.saveTask(t)
+		return
+	}
 	if a.budgetPhase == "status" { // the interrupted worker answered with its status: ask the requester
 		b.askExtensionLocked(a, t, text)
 		return

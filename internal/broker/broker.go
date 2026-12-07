@@ -366,8 +366,9 @@ func (b *Broker) housekeep() {
 					}
 				case "status":
 					if now.Sub(a.reportAsked) > budgetGrace {
-						b.finishTaskLocked(t, "budget", fmt.Sprintf("time budget of %d minutes used up and the worker did not report", t.Budget.MaxMinutes))
-						toClose = append(toClose, a.worker)
+						// A worker deep in a long tool call cannot answer in time: that must not kill it. Put the question
+						// to the requester anyway (continue or stop); only "stop" ends the task.
+						b.askExtensionLocked(a, t, "(the worker has not answered the status request yet; it may be in a long tool call)")
 					}
 					continue
 				case "extend":
