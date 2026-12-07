@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +21,9 @@ type DelegateParams struct {
 	Task       string `json:"task"`
 	Title      string `json:"title"`
 	ProjectDir string `json:"project_dir"`
+	// Resume continues the worker session of an earlier task (its id) instead of starting fresh:
+	// the conversation, and the earlier worktree if it still exists, carry over. Same harness only.
+	Resume string `json:"resume,omitempty"`
 	// Queue says what to do when no model in the role's chain has room right now:
 	// true waits in the queue, false returns state "busy". Unset follows
 	// limits.when_full for agents; the user's delegations always queue.
@@ -135,6 +139,39 @@ func (b *Broker) Delegate(callerID string, p DelegateParams) (DelegateResult, er
 	t.Budget = model.Budget{MaxTurns: role.Budget.MaxTurns, MaxMinutes: role.Budget.MaxMinutes, MaxTokens: role.Budget.MaxTokens}
 	action, ruleIdx, firstDeny := "", -1, policy.Decision{RuleIndex: -1}
 	cands := b.candidatesLocked(role)
+	if p.Resume != "" {
+		prev := b.tasks[p.Resume]
+		switch {
+		case prev == nil:
+			return DelegateResult{}, errf("not_found", "no task %q to resume", p.Resume)
+		case prev.Session == "":
+			return DelegateResult{}, errf("bad_request", "task %s has no worker session to resume (it never started, or ran on an attached agent)", prev.ID)
+		case prev.State != model.TaskDone:
+			return DelegateResult{}, errf("bad_request", "task %s is still %s: message its worker with at_send instead of resuming it", prev.ID, prev.State)
+		case caller.ID != "user" && prev.CreatedBy != caller.ID:
+			return deny(fmt.Sprintf("task %s was delegated by %s: you can only resume your own", prev.ID, prev.CreatedBy))
+		}
+		harness, _ := policy.SplitModel(prev.Model)
+		kept := cands[:0:0]
+		for _, tg := range cands {
+			if tg.Harness == harness {
+				kept = append(kept, tg)
+			}
+		}
+		if len(kept) == 0 {
+			return deny(fmt.Sprintf("role %s has no model on %s, where task %s ran: a session resumes only on its own harness", p.Role, harness, prev.ID))
+		}
+		cands = kept
+		t.Resume, t.ResumeKind, t.ResumedFrom = prev.Session, "followup", prev.ID
+		if t.ProjectDir == "" {
+			t.ProjectDir = prev.ProjectDir
+		}
+		if prev.Worktree != "" {
+			if _, err := os.Stat(prev.Worktree); err == nil {
+				t.Worktree, t.Branch = prev.Worktree, prev.Branch
+			}
+		}
+	}
 	if len(cands) == 0 {
 		return deny(fmt.Sprintf("none of role %s's models can run on an installed, enabled harness", p.Role))
 	}
@@ -355,6 +392,7 @@ func (b *Broker) TaskUpdate(callerID string, p TaskUpdateParams) (*model.Task, e
 					t.Candidates = append(t.Candidates, tg.ID())
 				}
 				t.Budget = model.Budget{MaxTurns: role.Budget.MaxTurns, MaxMinutes: role.Budget.MaxMinutes, MaxTokens: role.Budget.MaxTokens}
+				t.BudgetUntil, t.Extensions = time.Time{}, 0
 				t.RuleIndex = -1
 			}
 			t.State = model.TaskQueued

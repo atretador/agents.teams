@@ -31,6 +31,10 @@ type Agent struct {
 	ExitNote  string    `json:"exit_note,omitempty"`
 	Usage     Usage     `json:"usage"`
 	Turns     int       `json:"turns"`
+	// Listening: an attached agent has a wait running (or ended one moments ago), so a message
+	// sent to it wakes it. Claude sessions have no push: without a wait it only sees its inbox on
+	// its next turn. Filled in by Agents(); not stored.
+	Listening bool `json:"listening,omitempty"`
 }
 
 type Budget struct {
@@ -66,13 +70,25 @@ type Task struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 	StartedAt  time.Time `json:"started_at,omitempty"`
 	Budget     Budget    `json:"budget"`
+	// BudgetUntil is the extended time-budget deadline once the requester allowed more time
+	// (zero: StartedAt + Budget.MaxMinutes); Extensions counts how many times that happened.
+	BudgetUntil time.Time `json:"budget_until,omitempty"`
+	Extensions  int       `json:"extensions,omitempty"`
 	// Scheduling (set at delegate time)
 	Profile    string   `json:"profile,omitempty"`
 	Candidates []string `json:"candidates,omitempty"` // harness:model chain still allowed by policy
 	Model      string   `json:"model,omitempty"`      // the one that got started
 	RuleIndex  int      `json:"rule_index"`
 	TargetID   string   `json:"target_id,omitempty"` // delegate to an existing agent
-	Note       string   `json:"note,omitempty"`
+	// Session is the harness session id of the worker that ran this task (set once known); it is
+	// what a later task resumes. Resume is the session this task's worker continues instead of
+	// starting fresh, ResumeKind says why ("followup" a new task on an earlier one, "restart" the
+	// broker restarted mid-task) and ResumedFrom is the earlier task of a follow-up.
+	Session     string `json:"session,omitempty"`
+	Resume      string `json:"resume,omitempty"`
+	ResumeKind  string `json:"resume_kind,omitempty"`
+	ResumedFrom string `json:"resumed_from,omitempty"`
+	Note        string `json:"note,omitempty"`
 }
 
 type Post struct {

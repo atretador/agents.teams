@@ -78,8 +78,9 @@ type Role struct {
 	Models      RoleModels `toml:"models" json:"models"`     // registry models by priority (lower first)
 	Guidance    string     `toml:"guidance" json:"guidance"` // appended to the worker's system prompt
 	Budget      Budget     `toml:"budget" json:"budget"`
-	Color       string     `toml:"color" json:"color,omitempty"`   // dashboard card colour, "#rrggbb"; empty = automatic
-	Skills      []string   `toml:"skills" json:"skills,omitempty"` // extra skills for this role, added to [workers].skills
+	Thinking    string     `toml:"thinking" json:"thinking,omitempty"` // reasoning effort for this role's workers (pi: off..xhigh, claude: low..max, opencode: model variant); empty = harness default
+	Color       string     `toml:"color" json:"color,omitempty"`       // dashboard card colour, "#rrggbb"; empty = automatic
+	Skills      []string   `toml:"skills" json:"skills,omitempty"`     // extra skills for this role, added to [workers].skills
 }
 
 type Grant struct {

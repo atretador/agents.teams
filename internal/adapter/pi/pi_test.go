@@ -88,8 +88,8 @@ func TestModelError(t *testing.T) {
 }
 
 func TestArgs(t *testing.T) {
-	a := strings.Join(Args(adapter.Spec{Model: "p/m", Profile: adapter.ProfileReadOnly, SystemAppend: "S", ResumeSession: "r1", PiExtension: "/x.ts"}), " ")
-	for _, want := range []string{"--mode rpc", "--model p/m", "--append-system-prompt S", "--session r1", "-e /x.ts", "read,grep,find,ls,at_guide"} {
+	a := strings.Join(Args(adapter.Spec{Model: "p/m", Profile: adapter.ProfileReadOnly, SystemAppend: "S", ResumeSession: "r1", PiExtension: "/x.ts", Thinking: "xhigh"}), " ")
+	for _, want := range []string{"--mode rpc", "--model p/m", "--thinking xhigh", "--append-system-prompt S", "--session r1", "-e /x.ts", "read,grep,find,ls,at_guide"} {
 		if !strings.Contains(a, want) {
 			t.Errorf("missing %q in %s", want, a)
 		}

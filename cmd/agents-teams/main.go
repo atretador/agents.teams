@@ -47,9 +47,11 @@ Overview:
   transcript <agent> [-n 50]     recent activity of an agent
 
 Work:
-  delegate --role R [--dir D] [--title T] <task text>
+  delegate --role R [--dir D] [--title T] [--resume TASK] <task text>
   delegate --to <agent> <task text>
   send <agent|user> [--mode prompt|steer|follow_up] <text>
+  poke <agent> [--force] <text>  type a message into an attached session's tmux pane (Claude sessions have no push; use when
+                                 send says the recipient is not listening)
   ask [--to user|<agent>] <question>
   answer <question-id> <text>
   questions                      open questions
@@ -337,13 +339,14 @@ func cli(cmd string, rest []string) error {
 		return nil
 
 	case "delegate":
-		var role, to, dir, title *string
+		var role, to, dir, title, resume *string
 		_, pos, err := parse(cmd, rest, func(fs *flag.FlagSet) {
 			agent = agentFlag(fs)
 			role = fs.String("role", "", "role")
 			to = fs.String("to", "", "agent id")
 			dir = fs.String("dir", "", "project dir (default: current dir)")
 			title = fs.String("title", "", "card title")
+			resume = fs.String("resume", "", "task id whose worker session to resume")
 		})
 		if err != nil {
 			return err
@@ -351,7 +354,7 @@ func cli(cmd string, rest []string) error {
 		if *dir == "" {
 			*dir, _ = os.Getwd()
 		}
-		raw, err := call(*agent, "delegate", map[string]any{"role": *role, "to": *to, "task": strings.Join(pos, " "), "title": *title, "project_dir": *dir}, nil)
+		raw, err := call(*agent, "delegate", map[string]any{"role": *role, "to": *to, "task": strings.Join(pos, " "), "title": *title, "project_dir": *dir, "resume": *resume}, nil)
 		if err != nil {
 			return err
 		}
@@ -369,6 +372,26 @@ func cli(cmd string, rest []string) error {
 			printJSON(raw)
 		}
 		return err
+
+	case "poke":
+		var force *bool
+		_, pos, err := parse(cmd, rest, func(fs *flag.FlagSet) {
+			agent = agentFlag(fs)
+			force = fs.Bool("force", false, "type even if the prompt holds unsent text")
+		})
+		if err != nil || len(pos) < 2 {
+			return fmt.Errorf("usage: poke <agent> [--force] <text>")
+		}
+		var r struct{ Agents []model.Agent }
+		if _, err := call("", "agents.list", map[string]any{"all": false}, &r); err != nil {
+			return err
+		}
+		for _, a := range r.Agents {
+			if a.ID == pos[0] {
+				return poke(a, strings.Join(pos[1:], " "), firstNonEmptyStr(*agent, "user"), *force)
+			}
+		}
+		return fmt.Errorf("no live agent %q", pos[0])
 
 	case "ask":
 		var to *string
@@ -723,4 +746,13 @@ func formatEvent(e model.Event) string {
 		return fmt.Sprintf("%s  %s %s", head, s("id"), s("state"))
 	}
 	return fmt.Sprintf("%s  agent=%s task=%s %s", head, e.Agent, e.Task, truncate(string(e.Data), 300))
+}
+
+func firstNonEmptyStr(s ...string) string {
+	for _, x := range s {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
 }

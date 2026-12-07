@@ -32,11 +32,19 @@ type agentRT struct {
 	inboxCursor int64
 	lastHops    int // hop count of the last agent→agent message this agent received
 	busy        bool
-	lastActive  time.Time
-	pendingIn   int               // messages queued while busy: each runs as its own turn after the current one
-	workerQs    map[string]string // our question id -> worker question id
-	modelEntry  string            // registry name or "harness:model" this agent runs on
-	modelLeases []string          // leases held for its model's capacity (see capacity.go)
+	// Time budget: "" running, "status" interrupted and asked for a status (reportAsked), "extend" the
+	// requester was asked (extQID) whether it may continue.
+	waiters      int       // waits running for this agent
+	lastWaitEnd  time.Time // when its last wait returned
+	budgetPhase  string
+	reportAsked  time.Time
+	extQID       string
+	budgetStatus string
+	lastActive   time.Time
+	pendingIn    int               // messages queued while busy: each runs as its own turn after the current one
+	workerQs     map[string]string // our question id -> worker question id
+	modelEntry   string            // registry name or "harness:model" this agent runs on
+	modelLeases  []string          // leases held for its model's capacity (see capacity.go)
 }
 
 func pidAlive(pid int) bool {
@@ -132,7 +140,7 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 			b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
 		}
 	}
-	if t := b.tasks[a.TaskID]; t != nil && t.State != model.TaskDone && t.State != model.TaskBacklog {
+	if t := b.tasks[a.TaskID]; t != nil && t.State != model.TaskDone && t.State != model.TaskBacklog && !b.closing {
 		b.finishTaskLocked(t, "failed", "worker exited: "+note)
 	}
 	// tasks assigned to an attached session go back to the backlog
@@ -144,7 +152,7 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 	}
 	b.saveAgent(a)
 	b.emit("agent.exited", a.ID, a.TaskID, "", map[string]any{"note": note})
-	if a.Kind == "spawned" {
+	if a.Kind == "spawned" && !b.closing {
 		b.cleanupWorktreeLocked(b.tasks[a.TaskID])
 	}
 	go b.schedule()
@@ -230,6 +238,12 @@ func (b *Broker) startWorker(taskID string) {
 		b.emit("agent.registered", id, t.ID, "", a.Agent)
 		cwd := t.ProjectDir
 		needWT := t.Profile == string(adapter.ProfileEditWorktree)
+		if t.Worktree != "" { // a resumed task keeps the worktree its session worked in
+			if _, err := os.Stat(t.Worktree); err == nil {
+				cwd, needWT = t.Worktree, false
+				a.Cwd = t.Worktree
+			}
+		}
 		b.mu.Unlock()
 
 		if needWT {
@@ -250,7 +264,7 @@ func (b *Broker) startWorker(taskID string) {
 		}
 
 		spec := adapter.Spec{
-			AgentID: id, Model: mdl, Cwd: cwd, Profile: adapter.Profile(t.Profile),
+			AgentID: id, Model: mdl, Thinking: role.Thinking, ResumeSession: t.Resume, Cwd: cwd, Profile: adapter.Profile(t.Profile),
 			Skills:       workerSkills(b.cfg.Workers.Skills, role.Skills),
 			SystemAppend: b.workerSystemPrompt(a, t, role),
 			Env:          map[string]string{"AT_AGENT_ID": id, "AT_SOCKET": b.opts.Socket},
@@ -319,7 +333,17 @@ func (b *Broker) workerSystemPrompt(a *agentRT, t *model.Task, role config.Role)
 
 func (b *Broker) taskPrompt(t *model.Task) string {
 	var sb strings.Builder
+	if t.ResumeKind == "restart" {
+		fmt.Fprintf(&sb, "[agents.teams task %s from %s] The broker was restarted and interrupted your work; this is your session, resumed. Check where you were (git status, your last steps) and carry on with the task. Do not start over.", t.ID, t.CreatedBy)
+		if t.Worktree != "" {
+			fmt.Fprintf(&sb, " You are in your git worktree on branch %s.", t.Branch)
+		}
+		return sb.String()
+	}
 	fmt.Fprintf(&sb, "[agents.teams task %s from %s]\n", t.ID, t.CreatedBy)
+	if t.ResumeKind == "followup" {
+		fmt.Fprintf(&sb, "This continues your earlier task %s in the same session: you keep that context. New instructions:\n\n", t.ResumedFrom)
+	}
 	if t.Title != "" && t.Title != t.Body {
 		sb.WriteString("# " + t.Title + "\n\n")
 	}
@@ -346,6 +370,10 @@ func (b *Broker) pump(id string, w adapter.Worker) {
 		case adapter.EvSession:
 			a.Session = ev.Session
 			b.saveAgent(a)
+			if t != nil && ev.Session != "" {
+				t.Session = ev.Session
+				b.saveTask(t)
+			}
 		case adapter.EvTurnStart:
 			a.busy = true
 			b.setStateLocked(a, "working")
@@ -422,6 +450,10 @@ func (b *Broker) turnEndedLocked(a *agentRT, t *model.Task, text string, w adapt
 		return
 	}
 	if t.State == model.TaskDone {
+		return
+	}
+	if a.budgetPhase == "status" { // the interrupted worker answered with its status: ask the requester
+		b.askExtensionLocked(a, t, text)
 		return
 	}
 	// waiting on its own question: not finished yet

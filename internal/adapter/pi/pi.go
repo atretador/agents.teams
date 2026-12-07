@@ -86,6 +86,9 @@ func Args(spec adapter.Spec) []string {
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
 	}
+	if spec.Thinking != "" {
+		args = append(args, "--thinking", spec.Thinking)
+	}
 	for _, s := range spec.Skills {
 		args = append(args, "--skill", expandHome(s))
 	}

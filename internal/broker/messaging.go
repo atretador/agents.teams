@@ -23,6 +23,13 @@ type SendParams struct {
 type SendResult struct {
 	MessageID string `json:"message_id"`
 	Delivered bool   `json:"delivered"`
+	// Note explains a delivery that will not be seen soon (the recipient is not waiting on its inbox).
+	Note string `json:"note,omitempty"`
+}
+
+// listeningLocked: an attached agent is blocked in a wait (or only just left one, e.g. a wait loop restarting).
+func (a *agentRT) listeningLocked() bool {
+	return a.waiters > 0 || time.Since(a.lastWaitEnd) < 20*time.Second
 }
 
 func (b *Broker) Send(callerID string, p SendParams) (SendResult, error) {
@@ -85,7 +92,14 @@ func (b *Broker) Send(callerID string, p SendParams) (SendResult, error) {
 			b.saveTask(t)
 		}
 	}
-	return SendResult{MessageID: id, Delivered: delivered}, nil
+	res := SendResult{MessageID: id, Delivered: delivered}
+	if target != nil && target.Kind == "attached" && !target.listeningLocked() {
+		res.Note = fmt.Sprintf("%s is not waiting on its inbox: Claude sessions have no push, so it only sees this at its next at_inbox or when the user prompts it. The user was notified; `agents-teams poke %s <text>` types it into the session's tmux pane.", target.ID, target.ID)
+		if from != "user" {
+			go b.notifyUser(fmt.Sprintf("%s has a message from %s but is not listening", target.ID, from), truncate(p.Text, 120))
+		}
+	}
+	return res, nil
 }
 
 // inboxMatch: events addressed to agent id.
@@ -155,6 +169,15 @@ func (b *Broker) Wait(ctx context.Context, callerID string, p WaitParams) WaitRe
 		return !p.Me && len(ids) == 0
 	}
 	b.mu.Lock()
+	if a := b.agents[me]; a != nil && (p.Me || len(ids) == 0) {
+		a.waiters++
+		defer func() {
+			b.mu.Lock()
+			a.waiters--
+			a.lastWaitEnd = time.Now()
+			b.mu.Unlock()
+		}()
+	}
 	cur := b.seq
 	if p.Cursor != nil {
 		cur = *p.Cursor
@@ -273,6 +296,10 @@ func (b *Broker) Answer(callerID, qid, text string) error {
 	b.emit("answer", me, q.TaskID, q.From, map[string]any{"question_id": qid, "question": q.Text, "answer": text, "by": me})
 	a := b.agents[q.From]
 	if a == nil {
+		return nil
+	}
+	if a.extQID == qid { // the requester's answer to "may it continue after the time budget?"
+		b.resolveExtensionLocked(a, b.tasks[q.TaskID], me, text)
 		return nil
 	}
 	if q.WorkerQID != "" { // harness-level question: answer through the adapter
@@ -397,7 +424,9 @@ func (b *Broker) Agents(all bool) []model.Agent {
 	out := []model.Agent{}
 	for _, a := range b.agents {
 		if all || a.State != "exited" {
-			out = append(out, a.Agent)
+			ag := a.Agent
+			ag.Listening = a.Kind == "attached" && a.State != "exited" && a.listeningLocked()
+			out = append(out, ag)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })

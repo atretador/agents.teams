@@ -710,3 +710,98 @@ func TestPendingExclusivePausesDelegationAndWarnsRequesters(t *testing.T) {
 		t.Fatalf("should time out while the worker still runs: %+v", res)
 	}
 }
+
+func TestTimeBudgetAsksForStatusThenRequesterExtends(t *testing.T) {
+	b, _ := newTestBroker(t)
+	b.mu.Lock()
+	tk := &model.Task{ID: "t-b", State: model.TaskWorking, CreatedBy: "user", AgentID: "pi-b", Role: "explorer",
+		StartedAt: time.Now().Add(-2 * time.Hour), Budget: model.Budget{MaxMinutes: 60}}
+	b.tasks["t-b"] = tk
+	a := &agentRT{Agent: model.Agent{ID: "pi-b", Kind: "spawned", Harness: "pi", State: "working", TaskID: "t-b"},
+		outbox: make(chan delivery, 8), busy: true}
+	b.agents["pi-b"] = a
+	if !budgetDeadline(tk).Before(time.Now()) {
+		t.Fatal("budget should be over")
+	}
+	if !b.askBudgetStatusLocked(a, tk, time.Now()) || a.budgetPhase != "status" {
+		t.Fatal("worker should be interrupted for a status")
+	}
+	a.busy = false
+	b.turnEndedLocked(a, tk, "half done", nil) // its status reply
+	if tk.State != model.TaskNeedsUser || a.budgetPhase != "extend" || a.extQID == "" {
+		t.Fatalf("task should wait for the requester: %s %q", tk.State, a.budgetPhase)
+	}
+	qid := a.extQID
+	b.mu.Unlock()
+	if err := b.Answer("user", qid, "continue, focus on tests"); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	if tk.State != model.TaskWorking || tk.Extensions != 1 || !budgetDeadline(tk).After(time.Now()) || a.budgetPhase != "" {
+		t.Fatalf("continue should extend by one budget: %s ext=%d phase=%q", tk.State, tk.Extensions, a.budgetPhase)
+	}
+	// second round: the worker ran its continuation turn, then the requester stops it
+	a.busy, a.pendingIn = false, 0
+	b.askBudgetStatusLocked(a, tk, time.Now())
+	b.turnEndedLocked(a, tk, "still going", nil)
+	qid = a.extQID
+	b.mu.Unlock()
+	if err := b.Answer("user", qid, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if tk.State != model.TaskDone || tk.Outcome != "budget" || tk.Result != "still going" {
+		t.Fatalf("stop should end the task with the status: %s %s %q", tk.State, tk.Outcome, tk.Result)
+	}
+}
+
+func TestResumeFollowUpAndRestart(t *testing.T) {
+	b, ads := newTestBroker(t)
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj", Pid: 0})
+	res, err := b.Delegate(me, DelegateParams{Role: "explorer", Task: "first job"})
+	if err != nil || res.State != "running" {
+		t.Fatalf("delegate = %+v %v", res, err)
+	}
+	waitFor(t, "first done", func() bool { st, _ := taskState(b, res.TaskID); return st == model.TaskDone })
+	b.mu.Lock()
+	sess := b.tasks[res.TaskID].Session
+	b.mu.Unlock()
+	if sess == "" {
+		t.Fatal("the task should remember its worker session")
+	}
+	// a follow-up resumes that session on the same harness
+	r2, err := b.Delegate(me, DelegateParams{Role: "explorer", Task: "now the second part", Resume: res.TaskID})
+	if err != nil || r2.State != "running" {
+		t.Fatalf("resume delegate = %+v %v", r2, err)
+	}
+	waitFor(t, "follow-up done", func() bool { st, _ := taskState(b, r2.TaskID); return st == model.TaskDone })
+	specs := ads["pi"].specs
+	if len(specs) != 2 || specs[1].ResumeSession != sess {
+		t.Fatalf("second worker should resume %q: %+v", sess, specs)
+	}
+	if _, err := b.Delegate(me, DelegateParams{Role: "explorer", Task: "x", Resume: "t-999"}); err == nil {
+		t.Fatal("resuming an unknown task must fail")
+	}
+	if _, err := b.Delegate("user", DelegateParams{Role: "implementer", Task: "x", Resume: res.TaskID}); err != nil {
+		t.Fatalf("denial is a result, not an error: %v", err)
+	}
+
+	// a task that was working when the broker stopped is queued to resume its session
+	b.mu.Lock()
+	tk := &model.Task{ID: "t-r", Title: "r", Body: "long job", State: model.TaskWorking, Role: "explorer", CreatedBy: me, AgentID: "pi-gone",
+		Model: "pi:localprov/m", Session: "sess-gone", Candidates: []string{"localprov:m@pi", "cloudprov:m@opencode"}, StartedAt: time.Now().Add(-time.Hour)}
+	b.st.Put("task", tk.ID, tk)
+	b.mu.Unlock()
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	got := b.tasks["t-r"]
+	ok := got.State == model.TaskQueued && got.Resume == "sess-gone" && got.ResumeKind == "restart" && len(got.Candidates) == 1 && got.StartedAt.IsZero()
+	prompt := b.taskPrompt(got)
+	b.mu.Unlock()
+	if !ok || !strings.Contains(prompt, "resumed") {
+		t.Fatalf("restart recovery: %+v prompt=%q", got, prompt)
+	}
+}

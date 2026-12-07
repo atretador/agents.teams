@@ -65,6 +65,9 @@ func Args(spec adapter.Spec) []string {
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
 	}
+	if spec.Thinking != "" {
+		args = append(args, "--effort", spec.Thinking)
+	}
 	if spec.SystemAppend != "" {
 		args = append(args, "--append-system-prompt", spec.SystemAppend)
 	}

@@ -40,6 +40,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -271,7 +272,11 @@ func (w *worker) runTurn(text string) {
 	w.em.Emit(adapter.Event{Kind: adapter.EvTurnStart})
 	args := []string{"run", "--standalone", "--format", "json"}
 	if w.spec.Model != "" {
-		args = append(args, "--model", w.spec.Model)
+		m := w.spec.Model
+		if w.spec.Thinking != "" && !strings.Contains(m, "#") {
+			m += "#" + w.spec.Thinking // provider/model#variant
+		}
+		args = append(args, "--model", m)
 	}
 	w.mu.Lock()
 	sess := w.session

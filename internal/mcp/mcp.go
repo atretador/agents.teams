@@ -55,6 +55,7 @@ var tools = []tool{
 		InputSchema: obj(map[string]any{"role": str("Role name from at_guide"), "to": str("Live agent id (instead of role)"),
 			"task": str("The full task: goal, context, constraints, and what the final report must contain"), "title": str("Short card title"),
 			"project_dir": str("Absolute project directory (defaults to yours)"),
+			"resume":      str("Task id of one of your finished tasks: its worker session is resumed (same harness, same worktree if it still exists) and `task` is the follow-up. Use when that worker's context is useful again."),
 			"queue":       boo("When nothing has capacity: true waits in the queue, false returns busy. Default: the user's setting (see when_full in at_guide)")}, "task")},
 	{Name: "at_send", method: "send", Description: "agents.teams: message an agent (id) or \"user\". mode: prompt (default), steer (interrupt its current turn), follow_up (after its current turn).",
 		InputSchema: obj(map[string]any{"to": str("Agent id or \"user\""), "text": str("Message"), "mode": str("prompt | steer | follow_up"), "task_id": str("Related task (optional)")}, "to", "text")},

@@ -32,6 +32,7 @@ type Spec struct {
 	// or a Claude model alias/id for claude (e.g. "sonnet", "claude-sonnet-5-5"). Empty = harness default.
 	Model        string
 	Cwd          string
+	Thinking     string // reasoning effort / variant from the role; empty = harness default
 	Profile      Profile
 	Skills       []string          // the only skills the worker may load (pi); nothing is discovered from the home directory
 	SystemAppend string            // role guidance appended to the harness system prompt
