@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atretador/agents.teams/internal/adapter"
 	"github.com/atretador/agents.teams/internal/config"
 	"github.com/atretador/agents.teams/internal/lease"
 	"github.com/atretador/agents.teams/internal/model"
@@ -28,6 +29,7 @@ const modelLeaseTTL = 10 * 365 * 24 * time.Hour
 type reservation struct {
 	entry  string
 	leases []string
+	notes  []string // what the worker will hold, and where it shares hardware
 }
 
 // targetLocked resolves a candidate id or an agent's model entry. An attached
@@ -130,7 +132,7 @@ func (b *Broker) spawnedLocked() int {
 func (b *Broker) needsLocked(t config.Target) []lease.Request {
 	var out []lease.Request
 	for _, n := range b.cfg.Needs(t) {
-		out = append(out, lease.Request{Resource: n.Resource, Amount: n.Amount, Key: n.Key, Slots: n.Slots})
+		out = append(out, lease.Request{Resource: n.Resource, Amount: n.Amount, Key: n.Key, Slots: n.Slots, Soft: n.Soft})
 	}
 	return out
 }
@@ -157,7 +159,10 @@ func (b *Broker) modelRoomLocked(entry string) string {
 	}
 	for _, rn := range blocked {
 		if l, held := b.leases.ExclusiveHolder(rn); held {
-			return fmt.Sprintf("%s is held exclusively by %s (%s)", rn, l.Owner, firstNonEmpty(l.Reason, "no reason given"))
+			return fmt.Sprintf("%s is held exclusively by %s (%s)", rn, leaseWho(l), firstNonEmpty(l.Reason, "no reason given"))
+		}
+		if p := b.leases.PendingFor(rn, ""); p != nil {
+			return fmt.Sprintf("%s is about to be held exclusively by %s (%s); new work waits", rn, p.Owner, firstNonEmpty(p.Reason, "no reason given"))
 		}
 	}
 	for _, req := range b.needsLocked(t) {
@@ -173,11 +178,14 @@ func (b *Broker) modelRoomLocked(entry string) string {
 }
 
 func (b *Broker) fullReason(req lease.Request, holders []model.Lease) string {
+	if p := b.leases.PendingFor(req.Resource, req.Owner); p != nil {
+		return fmt.Sprintf("%s is being cleared for exclusive use by %s (%s); new work on it waits until that is done", req.Resource, p.Owner, firstNonEmpty(p.Reason, "no reason given"))
+	}
 	used := 0
 	var who []string
 	for _, h := range holders {
 		used += h.Amount
-		w := h.Owner
+		w := leaseWho(h)
 		if h.Amount > 1 {
 			w += fmt.Sprintf(" ×%d", h.Amount)
 		}
@@ -210,24 +218,61 @@ func (b *Broker) fullReason(req lease.Request, holders []model.Lease) string {
 
 // reserveLocked takes the capacity a worker on entry needs, all or nothing.
 func (b *Broker) reserveLocked(entry, owner, why string) ([]string, string) {
-	if r := b.modelRoomLocked(entry); r != "" {
-		return nil, r
+	ids, _, r := b.reserveNotedLocked(entry, owner, "", why)
+	return ids, r
+}
+
+// leaseNotesLocked says which hardware a worker on entry will hold while it is busy, and
+// warns where that is already in use (shared hardware: not refused, but timings will not be clean).
+func (b *Broker) leaseNotesLocked(entry string) []string {
+	var held, warn []string
+	for _, req := range b.needsLocked(b.targetLocked(entry)) {
+		if !req.Soft {
+			continue
+		}
+		res := b.cfg.LeaseResources()[req.Resource]
+		held = append(held, fmt.Sprintf("%s %d%s", req.Resource, req.Amount, unitSuffix(res.Unit)))
+		hard := req
+		hard.Soft = false
+		if ok, holders, err := b.leases.Check(hard); err == nil && !ok {
+			warn = append(warn, "shared: "+b.fullReason(req, holders))
+		}
 	}
+	if len(held) == 0 {
+		return nil
+	}
+	return append([]string{"while busy this worker holds " + strings.Join(held, ", ")}, warn...)
+}
+
+func unitSuffix(u string) string {
+	if u == "" {
+		return ""
+	}
+	return " " + u
+}
+
+// reserveNotedLocked takes a worker's capacity for requester (the agent or user that asked for the work);
+// task is a note on the leases.
+func (b *Broker) reserveNotedLocked(entry, owner, task, why string) ([]string, []string, string) {
+	if r := b.modelRoomLocked(entry); r != "" {
+		return nil, nil, r
+	}
+	notes := b.leaseNotesLocked(entry)
 	var ids []string
 	for _, req := range b.needsLocked(b.targetLocked(entry)) {
-		req.Owner, req.Reason, req.TTL = owner, why, modelLeaseTTL
+		req.Owner, req.Task, req.Reason, req.TTL = owner, task, why, modelLeaseTTL
 		l, holders, err := b.leases.Acquire(req)
 		if err != nil || l == nil {
 			b.releaseLeasesLocked(ids)
 			if err != nil {
-				return nil, err.Error()
+				return nil, nil, err.Error()
 			}
-			return nil, b.fullReason(req, holders)
+			return nil, nil, b.fullReason(req, holders)
 		}
 		ids = append(ids, l.ID)
 		b.emit("lease.granted", owner, "", "", l)
 	}
-	return ids, ""
+	return ids, notes, ""
 }
 
 func (b *Broker) releaseLeasesLocked(ids []string) {
@@ -298,9 +343,9 @@ func (b *Broker) tryStartLocked(t *model.Task, now time.Time, extra int) string 
 	var why []string
 	for _, c := range t.Candidates {
 		label := b.targetLocked(c).Label()
-		ids, r := b.reserveLocked(c, "task:"+t.ID, fmt.Sprintf("worker for %s (%s on %s)", t.ID, firstNonEmpty(t.Role, "task"), label))
+		ids, notes, r := b.reserveNotedLocked(c, firstNonEmpty(t.CreatedBy, "user"), t.ID, fmt.Sprintf("worker for %s (%s on %s)", t.ID, firstNonEmpty(t.Role, "task"), label))
 		if r == "" {
-			b.reserved[t.ID] = reservation{entry: c, leases: ids}
+			b.reserved[t.ID] = reservation{entry: c, leases: ids, notes: notes}
 			return ""
 		}
 		why = append(why, label+": "+r)
@@ -346,4 +391,59 @@ func (b *Broker) setModelLocked(a *agentRT, mdl string) {
 	a.modelLeases = nil
 	b.syncModelLeasesLocked(a)
 	b.saveAgent(a)
+}
+
+// leaseWho names a lease's holder: whoever asked for it, and the subagent using it.
+func leaseWho(l model.Lease) string {
+	if l.Worker != "" && l.Worker != l.Owner {
+		return l.Owner + " (via " + l.Worker + ")"
+	}
+	return l.Owner
+}
+
+// leasePendingLocked reacts to an exclusive request that has to wait: it tells the ops channel and the
+// agents that requested the work now holding the resource, so they can wrap up and stop delegating.
+func (b *Broker) leasePendingLocked(p model.PendingLease, holders []model.Lease) {
+	b.emit("lease.pending", p.Owner, "", "", p)
+	seen := map[string]bool{p.Owner: true}
+	var names []string
+	for _, h := range holders {
+		names = append(names, leaseWho(h))
+		if seen[h.Owner] {
+			continue
+		}
+		seen[h.Owner] = true
+		a := b.agents[h.Owner]
+		if a == nil || a.State == "exited" {
+			continue
+		}
+		text := fmt.Sprintf("[agents.teams] %s needs exclusive access to %s (%s). Let the work already running finish, do not delegate anything new that uses %s, and release any lease you hold on it. New delegations on it are paused until %s is done.",
+			p.Owner, p.Resource, firstNonEmpty(p.Reason, "no reason given"), p.Resource, p.Owner)
+		if a.Kind == "spawned" {
+			b.pushToAgentLocked(a.ID, text, adapter.ModeSteer)
+			continue
+		}
+		b.emit("message", "agents.teams", "", a.ID, map[string]any{"id": b.nextID("m"), "from": "agents.teams", "text": text, "mode": string(adapter.ModeSteer), "urgent": true})
+	}
+	b.postLocked("ops", "agents.teams", fmt.Sprintf("⏳ %s wants %s exclusively (%s); new work on it is paused. Held by: %s", p.Owner, p.Resource, firstNonEmpty(p.Reason, "no reason given"), firstNonEmpty(strings.Join(names, ", "), "nobody")))
+}
+
+func (b *Broker) onLeasePending(p model.PendingLease, started bool) {
+	if started {
+		b.mu.Lock()
+		var holders []model.Lease
+		res, _ := b.leases.Status()
+		for _, r := range res {
+			if r.Name == p.Resource {
+				holders = r.Holders
+			}
+		}
+		b.leasePendingLocked(p, holders)
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Lock()
+	b.emit("lease.pending_ended", p.Owner, "", "", p)
+	b.mu.Unlock()
+	b.schedule()
 }

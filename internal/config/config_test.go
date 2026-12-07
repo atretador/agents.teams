@@ -153,3 +153,21 @@ func TestRegistryValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoLeaseUses(t *testing.T) {
+	off, on := false, true
+	uses := map[string]int{"cpu.threads": 4}
+	for name, tc := range map[string]struct {
+		m    Model
+		want int
+	}{
+		"unset":   {Model{Uses: uses}, 1},
+		"on":      {Model{Uses: uses, AutoLease: &on}, 1},
+		"off":     {Model{Uses: uses, AutoLease: &off}, 0},
+		"no uses": {Model{AutoLease: &on}, 0},
+	} {
+		if got := len(tc.m.LeaseUses()); got != tc.want {
+			t.Errorf("%s: %d uses, want %d", name, got, tc.want)
+		}
+	}
+}

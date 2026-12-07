@@ -98,7 +98,9 @@ type Lease struct {
 	Resource   string    `json:"resource"`
 	Amount     int       `json:"amount"`
 	Exclusive  bool      `json:"exclusive"`
-	Owner      string    `json:"owner"`
+	Owner      string    `json:"owner"`            // who asked for it: the agent (or user) that requested the work
+	Worker     string    `json:"worker,omitempty"` // the subagent doing that work, as a note; the lease ends with it
+	Task       string    `json:"task,omitempty"`   // the task the lease was taken for
 	Reason     string    `json:"reason"`
 	Key        string    `json:"key,omitempty"`   // switched resources: the model this lease uses
 	Slots      int       `json:"slots,omitempty"` // switched resources: how many leases that model allows at once
@@ -106,16 +108,27 @@ type Lease struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
+// PendingLease is a request for exclusive access that is waiting for the current holders to finish.
+// While it waits, new work on that resource waits too, so the holders can drain.
+type PendingLease struct {
+	ID       string    `json:"id"`
+	Resource string    `json:"resource"`
+	Owner    string    `json:"owner"`
+	Reason   string    `json:"reason"`
+	Since    time.Time `json:"since"`
+}
+
 type Resource struct {
-	Name     string  `json:"name"`
-	Kind     string  `json:"kind"`
-	Total    int     `json:"total"`
-	Used     int     `json:"used"`
-	Reserved int     `json:"reserved"`
-	Unit     string  `json:"unit,omitempty"`
-	Note     string  `json:"note,omitempty"`
-	Key      string  `json:"key,omitempty"` // switched: the model being served now (empty = idle)
-	Holders  []Lease `json:"holders"`
+	Name     string         `json:"name"`
+	Kind     string         `json:"kind"`
+	Total    int            `json:"total"`
+	Used     int            `json:"used"`
+	Reserved int            `json:"reserved"`
+	Unit     string         `json:"unit,omitempty"`
+	Note     string         `json:"note,omitempty"`
+	Key      string         `json:"key,omitempty"` // switched: the model being served now (empty = idle)
+	Holders  []Lease        `json:"holders"`
+	Pending  []PendingLease `json:"pending,omitempty"` // exclusive requests waiting; new work waits behind them
 }
 
 type Approval struct {

@@ -20,7 +20,9 @@ function normalize(c) {
     for (const k of ['type', 'attached', 'note']) if (!m[k]) delete m[k];
     if (!m.limit) delete m.limit;
     m.harness = Object.fromEntries(Object.entries(m.harness || {}).filter(([, v]) => v && v.trim()));
+    if (m.uses) for (const [r, v] of Object.entries(m.uses)) if (!(v > 0)) delete m.uses[r];
     if (!m.uses || !Object.keys(m.uses).length) delete m.uses;
+    if (m.auto_lease !== false) delete m.auto_lease; // on is the default; only "off" is stored
   }
   for (const p of Object.values(o.providers || {})) {
     for (const k of ['type', 'note']) if (!p[k]) delete p[k];
@@ -282,6 +284,47 @@ function harnessPanel() {
       h('span', { class: 'row' }, btn('↑', () => move(x, -1)), btn('↓', () => move(x, 1)))))));
 }
 
+// ---- auto-lease: hardware a busy worker on a model reserves by itself -------
+const countedRes = () => Object.entries(draft.resources || {}).filter(([, r]) => r.kind === 'counted');
+const leaseOn = m => m.auto_lease !== false;
+function leaseCell(key, m) {
+  const on = leaseOn(m), uses = Object.entries(m.uses || {}).filter(([, v]) => v > 0);
+  const toggle = h('span', { class: 'switch lease-toggle' + (on ? ' on' : ''), role: 'switch', 'aria-checked': String(on), title: on ? 'Auto-lease is on: a busy worker on this model reserves this hardware' : 'Auto-lease is off',
+    onclick: () => {
+      m.auto_lease = !on;
+      if (m.auto_lease && !uses.length) { render(); leaseDialog(key, m); } else render();
+    } }, icon('lock', 14), h('span', { class: 'track' }));
+  const cog = h('button', { class: 'small', title: on ? 'Choose the hardware to reserve' : 'Turn auto-lease on to edit', disabled: !on,
+    onclick: () => leaseDialog(key, m) }, icon('cog', 14));
+  return h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, toggle, cog,
+    on ? (uses.length ? uses.map(([r, v]) => h('span', { class: 'tag' }, `${r} ${v}`)) : h('span', { class: 'dim' }, 'nothing chosen')) : null);
+}
+function leaseDialog(key, m) {
+  const res = countedRes(), pick = { ...(m.uses || {}) };
+  const rows = res.map(([name, r]) => {
+    const avail = r.total - (r.reserved || 0), on = pick[name] > 0;
+    const amt = h('input', { type: 'number', min: 1, max: avail, value: pick[name] || 1, disabled: !on, style: { width: '80px' },
+      oninput: e => { pick[name] = Math.max(1, Math.min(avail, parseInt(e.target.value, 10) || 1)); } });
+    return h('div', { class: 'row', style: { gap: '10px', padding: '6px 0' } },
+      h('input', { type: 'checkbox', checked: on, onchange: e => { if (e.target.checked) pick[name] = parseInt(amt.value, 10) || 1; else delete pick[name]; amt.disabled = !e.target.checked; } }),
+      h('span', { class: 'mono', style: { minWidth: '120px' } }, name), amt,
+      h('span', { class: 'sub' }, `of ${avail}${r.unit ? ' ' + r.unit : ''}${r.note ? ' · ' + r.note : ''}`));
+  });
+  const dlg = h('dialog', null,
+    h('h2', null, 'Auto-lease: ' + key),
+    h('p', { class: 'lede' }, 'While a worker on this model is busy, the broker holds this hardware for it automatically. Nothing is reserved while it is idle. Models on a cloud provider usually need none.'),
+    rows.length ? rows : h('div', { class: 'empty' }, 'No counted resources yet. Add one (e.g. cpu.threads, gpu.vram) in Limits & resources.'),
+    h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '12px' } },
+      h('button', { onclick: () => dlg.close() }, 'Cancel'),
+      h('button', { class: 'primary', onclick: () => {
+        m.uses = Object.fromEntries(Object.entries(pick).filter(([, v]) => v > 0));
+        if (!Object.keys(m.uses).length) m.auto_lease = false;
+        dlg.close(); render();
+      } }, 'Save')));
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg); dlg.showModal();
+}
+
 function modelRow(key, m, cols) {
   const name = key.slice(key.indexOf(':') + 1), prov = key.slice(0, key.indexOf(':'));
   m.harness ||= {};
@@ -298,6 +341,7 @@ function modelRow(key, m, cols) {
     h('td', null, selL(m, 'type', [['', 'provider\'s'], ['local', 'local'], ['cloud', 'cloud']])),
     h('td', null, num(m, 'limit', { style: { width: '64px' }, placeholder: '∞' })),
     cols.map(cell),
+    h('td', null, leaseCell(key, m)),
     h('td', null, usage(resOf('model:' + key)) || h('span', { class: 'dim' }, m.limit ? '0/' + m.limit : '—')),
     h('td', { class: 'dim' }, used.join(', ') || '—'),
     h('td', null, btn('✕', () => {
@@ -326,7 +370,7 @@ function providerCard(p, keys, cols) {
       lf('Paused by', h('input', { type: 'text', value: (pv.blocked_by || []).join(', '), placeholder: 'none', style: { width: '90px' },
         oninput: e => { pv.blocked_by = e.target.value.split(',').map(x => x.trim()).filter(Boolean); bump(); } }), 'exclusive leases, e.g. gpu')),
     keys.length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
-      h('thead', null, h('tr', null, ['model', 'type', 'limit', ...cols.map(x => x + ' (name it uses)'), 'now', 'roles', ''].map(x => h('th', null, x)))),
+      h('thead', null, h('tr', null, ['model', 'type', 'limit', ...cols.map(x => x + ' (name it uses)'), 'auto-lease', 'now', 'roles', ''].map(x => h('th', null, x)))),
       h('tbody', null, keys.map(k => modelRow(k, draft.models[k], cols))))) : h('div', { class: 'empty' }, 'No models yet.'),
     h('div', { class: 'row', style: { marginTop: '8px' } }, addIn, h('button', { onclick: () => {
       const n = addIn.value.trim(), k = p + ':' + n; if (!n || draft.models[k]) return;

@@ -126,7 +126,7 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 		held[id] = true
 	}
 	a.modelLeases = nil
-	for _, l := range b.leases.ReleaseOwner(a.ID) {
+	for _, l := range b.leases.ReleaseFor(a.ID) {
 		b.emit("lease.released", a.ID, "", "", l)
 		if !held[l.ID] { // model capacity comes and goes with every worker: not worth an #ops post
 			b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
@@ -174,6 +174,9 @@ func (b *Broker) startWorker(taskID string) {
 		return
 	}
 	cands := append([]string(nil), t.Candidates...)
+	if hasRes && len(res.notes) > 0 {
+		b.postLocked("task:"+t.ID, "agents.teams", strings.Join(res.notes, "\n"))
+	}
 	if hasRes {
 		// start with the model whose capacity was reserved; earlier ones had no room
 		for i, c := range cands {
@@ -193,12 +196,15 @@ func (b *Broker) startWorker(taskID string) {
 		if i == 0 && hasRes && cand == res.entry {
 			leases = res.leases
 		} else {
-			ids, why := b.reserveLocked(cand, "task:"+t.ID, fmt.Sprintf("worker for %s (%s on %s)", t.ID, firstNonEmpty(t.Role, "task"), cand))
+			ids, notes, why := b.reserveNotedLocked(cand, firstNonEmpty(t.CreatedBy, "user"), t.ID, fmt.Sprintf("worker for %s (%s on %s)", t.ID, firstNonEmpty(t.Role, "task"), cand))
 			if why != "" {
 				b.mu.Unlock()
 				continue
 			}
 			leases = ids
+			if len(notes) > 0 {
+				b.postLocked("task:"+t.ID, "agents.teams", strings.Join(notes, "\n"))
+			}
 		}
 		ref := b.refOf(cand)
 		harness, mdl := policy.SplitModel(ref)
@@ -213,7 +219,7 @@ func (b *Broker) startWorker(taskID string) {
 		a := &agentRT{Agent: model.Agent{ID: id, Kind: "spawned", Harness: harness, Model: mdl, Class: b.classOf(cand), Role: t.Role,
 			Cwd: t.ProjectDir, State: "working", TaskID: t.ID, Parent: t.CreatedBy, StartedAt: time.Now()},
 			lastActive: time.Now(), busy: true, workerQs: map[string]string{}, modelEntry: cand, modelLeases: leases}
-		b.leases.Reown(leases, id) // from now on they go when the agent goes
+		b.leases.SetWorker(leases, id) // owner stays the requester; the leases end with this worker
 		a.inboxCursor = b.seq
 		b.agents[id] = a
 		t.AgentID, t.Model = id, ref
@@ -245,6 +251,7 @@ func (b *Broker) startWorker(taskID string) {
 
 		spec := adapter.Spec{
 			AgentID: id, Model: mdl, Cwd: cwd, Profile: adapter.Profile(t.Profile),
+			Skills:       workerSkills(b.cfg.Workers.Skills, role.Skills),
 			SystemAppend: b.workerSystemPrompt(a, t, role),
 			Env:          map[string]string{"AT_AGENT_ID": id, "AT_SOCKET": b.opts.Socket},
 			MCPCommand:   b.opts.MCPCommand, PiExtension: b.opts.PiExtension,
@@ -600,4 +607,17 @@ func (b *Broker) cleanupWorktreeLocked(t *model.Task) {
 		}
 		b.mu.Unlock()
 	}()
+}
+
+// workerSkills is the global allowlist plus the role's, without duplicates.
+func workerSkills(global, role []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range append(append([]string(nil), global...), role...) {
+		if s = strings.TrimSpace(s); s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }

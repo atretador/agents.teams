@@ -70,8 +70,13 @@ func (b *Broker) LeaseRenew(callerID, id string, ttlS int) (*model.Lease, error)
 }
 
 func (b *Broker) LeaseRelease(callerID, id string) error {
-	if l, ok := b.leases.Get(id); ok && callerID != "" && callerID != "user" && l.Owner != callerID {
-		return errf("denied", "lease %s belongs to %s", id, l.Owner)
+	if l, ok := b.leases.Get(id); ok && callerID != "" && callerID != "user" {
+		if l.Owner != callerID {
+			return errf("denied", "lease %s belongs to %s", id, l.Owner)
+		}
+		if l.Worker != "" || l.Task != "" {
+			return errf("denied", "lease %s is held for %s's work and ends with it (abort the task to release it early)", id, firstNonEmpty(l.Worker, l.Task))
+		}
 	}
 	l, ok := b.leases.Release(id)
 	if !ok {

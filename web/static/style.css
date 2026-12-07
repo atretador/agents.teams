@@ -380,3 +380,6 @@ input[type=color] { width: 34px; height: 26px; padding: 0; border-radius: 8px; b
 .harness .hn { font-family: var(--mono); font-weight: 600; }
 .provcard .pname { font-size: 15px; }
 .rolemodels { width: auto; }
+
+.lease-toggle { display: inline-flex; gap: 6px; justify-content: flex-start; color: var(--faint); }
+.lease-toggle.on { color: var(--done); }

@@ -41,12 +41,22 @@ type Provider struct {
 }
 
 type Model struct {
-	Type     string            `toml:"type,omitempty" json:"type,omitempty"`         // local | cloud; empty = the provider's
-	Limit    int               `toml:"limit,omitzero" json:"limit,omitempty"`        // requests of this model at once; 0 = unlimited
-	Harness  map[string]string `toml:"harness" json:"harness"`                       // harness -> the name it calls this model; a missing harness can't run it
-	Uses     map[string]int    `toml:"uses,omitempty" json:"uses,omitempty"`         // advanced: counted resources each request holds, e.g. {"gpu.vram" = 14}
-	Attached string            `toml:"attached,omitempty" json:"attached,omitempty"` // your own sessions on it count: never | working (default) | always
-	Note     string            `toml:"note,omitempty" json:"note,omitempty"`
+	Type    string            `toml:"type,omitempty" json:"type,omitempty"`  // local | cloud; empty = the provider's
+	Limit   int               `toml:"limit,omitzero" json:"limit,omitempty"` // requests of this model at once; 0 = unlimited
+	Harness map[string]string `toml:"harness" json:"harness"`                // harness -> the name it calls this model; a missing harness can't run it
+	Uses    map[string]int    `toml:"uses,omitempty" json:"uses,omitempty"`  // counted resources each busy worker on this model holds automatically, e.g. {"gpu.vram" = 14}
+	// AutoLease switches Uses on or off without losing them; unset means on (so Uses alone works as before).
+	AutoLease *bool  `toml:"auto_lease,omitempty" json:"auto_lease,omitempty"`
+	Attached  string `toml:"attached,omitempty" json:"attached,omitempty"` // your own sessions on it count: never | working (default) | always
+	Note      string `toml:"note,omitempty" json:"note,omitempty"`
+}
+
+// LeaseUses is what a busy worker on the model holds automatically: Uses, unless auto_lease is off.
+func (m Model) LeaseUses() map[string]int {
+	if m.AutoLease != nil && !*m.AutoLease {
+		return nil
+	}
+	return m.Uses
 }
 
 // RoleModel is one model in a role's list. Lower priority is tried first; ties keep list order.
@@ -272,6 +282,7 @@ type Need struct {
 	Amount   int
 	Key      string // switched resources
 	Slots    int    // switched resources
+	Soft     bool   // a model's auto-lease: shared (over-subscribed) rather than refused
 }
 
 func ModelPool(key string) string       { return "model:" + key }
@@ -290,13 +301,14 @@ func (c *Config) Needs(t Target) []Need {
 	if t.Prov.Limit > 0 {
 		out = append(out, Need{Resource: ProviderPool(t.Provider), Amount: 1})
 	}
-	keys := make([]string, 0, len(t.Def.Uses))
-	for k := range t.Def.Uses {
+	uses := t.Def.LeaseUses()
+	keys := make([]string, 0, len(uses))
+	for k := range uses {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		out = append(out, Need{Resource: k, Amount: t.Def.Uses[k]})
+		out = append(out, Need{Resource: k, Amount: uses[k], Soft: true})
 	}
 	if t.Prov.OneAtATime {
 		slots := t.Def.Limit

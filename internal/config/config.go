@@ -78,7 +78,8 @@ type Role struct {
 	Models      RoleModels `toml:"models" json:"models"`     // registry models by priority (lower first)
 	Guidance    string     `toml:"guidance" json:"guidance"` // appended to the worker's system prompt
 	Budget      Budget     `toml:"budget" json:"budget"`
-	Color       string     `toml:"color" json:"color,omitempty"` // dashboard card colour, "#rrggbb"; empty = automatic
+	Color       string     `toml:"color" json:"color,omitempty"`   // dashboard card colour, "#rrggbb"; empty = automatic
+	Skills      []string   `toml:"skills" json:"skills,omitempty"` // extra skills for this role, added to [workers].skills
 }
 
 type Grant struct {
@@ -114,6 +115,9 @@ type Workers struct {
 	IdleTimeout  string `toml:"idle_timeout" json:"idle_timeout"`
 	WorktreeRoot string `toml:"worktree_root" json:"worktree_root"` // default ~/.local/share/agents-teams/worktrees
 	ClaudeModel  string `toml:"claude_model" json:"claude_model"`
+	// Skills are the only skills a pi worker sees (paths to a skill file or directory, ~ allowed).
+	// Everything pi would otherwise discover under the home directory is switched off.
+	Skills []string `toml:"skills" json:"skills"`
 }
 
 type ProvInfo struct {

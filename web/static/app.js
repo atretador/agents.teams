@@ -76,7 +76,7 @@ function leaseBar(r) {
   const used = r.used ?? held.reduce((s, l) => s + (l.amount || 0), 0);
   const full = used + (r.reserved || 0) >= total;
   const tip = [`${r.name}: ${used} used, ${r.reserved || 0} reserved of ${total}`,
-    ...held.map(l => `  ${l.owner}: ${l.amount}${l.exclusive ? ' (exclusive)' : ''} - ${l.reason || ''}`)].join('\n');
+    ...held.map(l => `  ${l.owner}${l.worker ? ' via ' + l.worker : ''}: ${l.amount}${l.exclusive ? ' (exclusive)' : ''} - ${l.reason || ''}`)].join('\n');
   return h('div', { class: 'lbar', title: tip },
     h('div', { class: 'lab' }, h('span', { class: 'mono' }, r.name), h('span', { class: 'n' }, `${used}${r.reserved ? '+' + r.reserved : ''}/${total}`)),
     h('div', { class: 'bar' + (full ? ' full' : '') }, h('i', { class: 'used', style: { width: pct(used) } }), h('i', { class: 'res', style: { width: pct(r.reserved || 0) } })));

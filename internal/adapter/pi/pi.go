@@ -31,7 +31,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -77,9 +79,18 @@ func ToolsFor(p adapter.Profile, withExt bool) []string {
 
 // Args builds the command line (exported for tests).
 func Args(spec adapter.Spec) []string {
-	args := []string{"--mode", "rpc"}
+	args := []string{"--mode", "rpc",
+		// A worker sees only what the broker gives it: no skills, prompt templates, extensions or
+		// AGENTS.md/CLAUDE.md discovered from ~/.pi, ~/.agents or parent directories.
+		"--no-skills", "--no-prompt-templates", "--no-extensions", "--no-context-files"}
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
+	}
+	for _, s := range spec.Skills {
+		args = append(args, "--skill", expandHome(s))
+	}
+	if f := projectContextFile(spec.Cwd); f != "" {
+		args = append(args, "--append-system-prompt", f) // pi reads a path's contents
 	}
 	if spec.SystemAppend != "" {
 		args = append(args, "--append-system-prompt", spec.SystemAppend)
@@ -92,6 +103,29 @@ func Args(spec adapter.Spec) []string {
 		args = append(args, "--session", spec.ResumeSession)
 	}
 	return args
+}
+
+// projectContextFile returns AGENTS.md (else CLAUDE.md) directly inside the project directory, or "".
+func projectContextFile(cwd string) string {
+	if cwd == "" {
+		return ""
+	}
+	for _, n := range []string{"AGENTS.md", "CLAUDE.md"} {
+		p := filepath.Join(cwd, n)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			return p
+		}
+	}
+	return ""
+}
+
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, strings.TrimPrefix(p, "~"))
+		}
+	}
+	return p
 }
 
 type worker struct {

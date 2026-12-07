@@ -114,14 +114,14 @@ export function leases(root) {
         const used = r.used ?? 0, free = Math.max(0, r.total - used - (r.reserved || 0));
         const held = state.leases.filter(l => l.resource === r.name);
         return h('tr', null, h('td', { class: 'mono' }, r.name), h('td', null, r.kind === 'switched' ? (r.used ? 'switched: ' + r.key : 'switched: idle') : r.kind), h('td', null, used), h('td', null, r.reserved || 0),
-          h('td', null, r.total), h('td', { style: { color: free ? 'var(--done)' : 'var(--needs)' } }, free), h('td', { class: 'dim' }, held.map(l => l.owner).join(', ') || '-'));
+          h('td', null, r.total), h('td', { style: { color: free ? 'var(--done)' : 'var(--needs)' } }, free), h('td', { class: 'dim' }, held.map(l => l.owner + (l.worker ? ' (via ' + l.worker + ')' : '')).join(', ') || '-', (r.pending || []).map(p => h('span', { class: 'tag warn', title: p.reason || '' }, `⏳ ${p.owner} wants it exclusively`))));
       })))) : h('div', { class: 'empty' }, 'No resources yet. Add GPU or CPU resources under Settings, Limits & resources.'),
     h('h2', null, 'Active leases'),
     state.leases.length ? h('div', { class: 'tablewrap' }, h('table', null,
       h('thead', null, h('tr', null, ['ID', 'Resource', 'Amount', 'Owner', 'Reason', 'Acquired', 'Expires', ''].map(x => h('th', null, x)))),
       h('tbody', null, state.leases.map(l => h('tr', null,
         h('td', { class: 'mono' }, l.id), h('td', { class: 'mono' }, l.resource),
-        h('td', null, l.exclusive ? 'exclusive' : l.amount), h('td', { class: 'mono' }, l.owner), h('td', null, l.reason),
+        h('td', null, l.exclusive ? 'exclusive' : l.amount), h('td', { class: 'mono' }, l.owner, l.worker && h('span', { class: 'dim' }, ' via ' + l.worker)), h('td', null, l.reason),
         h('td', { class: 'dim' }, ago(l.acquired_at)),
         h('td', { class: 'dim' }, expires(l.expires_at)),
         h('td', null, h('button', { class: 'danger small', onclick: async () => {

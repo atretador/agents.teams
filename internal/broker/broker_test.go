@@ -11,6 +11,7 @@ import (
 
 	"github.com/atretador/agents.teams/internal/adapter"
 	"github.com/atretador/agents.teams/internal/config"
+	"github.com/atretador/agents.teams/internal/lease"
 	"github.com/atretador/agents.teams/internal/model"
 	"github.com/atretador/agents.teams/internal/store"
 )
@@ -603,5 +604,109 @@ func TestHarnessPriority(t *testing.T) {
 	}
 	if r, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "y"}); r.State != "denied" {
 		t.Fatalf("pi-only role without pi: %+v", r)
+	}
+}
+
+func TestAutoLeaseSharesAndWarns(t *testing.T) {
+	b, _ := newTestBrokerWith(t, func(c *config.Config) {
+		capacityConfig(c)
+		c.Resources["gpu.vram"] = config.Resource{Kind: "counted", Total: 16, Unit: "GiB"}
+		m := c.Models["cloudprov:m"]
+		m.Uses = map[string]int{"gpu.vram": 12}
+		c.Models["cloudprov:m"] = m
+		c.Roles["explorer"] = config.Role{Description: "c", Profile: "read-only", Models: prio("cloudprov:m")}
+	})
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	// profiling takes the hardware whole: the start is refused
+	x, _, _ := b.leases.Acquire(lease.Request{Owner: "perf", Resource: "gpu.vram", Amount: 1, Exclusive: true})
+	if x == nil {
+		t.Fatal("exclusive setup")
+	}
+	r2, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "again"})
+	if r2.State != "busy" || !strings.Contains(r2.Reason, "gpu.vram") {
+		t.Fatalf("exclusive hold should refuse: %+v", r2)
+	}
+	b.leases.Release(x.ID)
+	// otherwise sharing is allowed, with a warning naming what is in use
+	hold, _, _ := b.leases.Acquire(lease.Request{Owner: "other", Resource: "gpu.vram", Amount: 10})
+	if hold == nil {
+		t.Fatal("setup lease")
+	}
+	r, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "go"})
+	if r.State != "running" || !strings.Contains(r.Warning, "gpu.vram 12 GiB") || !strings.Contains(r.Warning, "shared") {
+		t.Fatalf("shared hardware should start with a warning: %+v", r)
+	}
+}
+
+func TestPendingExclusivePausesDelegationAndWarnsRequesters(t *testing.T) {
+	b, ads := newTestBrokerWith(t, func(c *config.Config) {
+		capacityConfig(c)
+		c.Resources["gpu.vram"] = config.Resource{Kind: "counted", Total: 16, Unit: "GiB"}
+		m := c.Models["cloudprov:m"]
+		m.Uses = map[string]int{"gpu.vram": 4}
+		c.Models["cloudprov:m"] = m
+		c.Roles["explorer"] = config.Role{Description: "c", Profile: "read-only", Models: prio("cloudprov:m")}
+	})
+	a, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	other, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	ads["opencode"].ask = true // the worker stays busy
+	r, _ := b.Delegate(a, DelegateParams{Role: "explorer", Task: "long"})
+	if r.State != "running" {
+		t.Fatalf("delegate = %+v", r)
+	}
+	waitFor(t, "worker holds its lease", func() bool {
+		_, ls := b.LeaseStatus()
+		for _, l := range ls {
+			if l.Resource == "gpu.vram" && l.Worker != "" {
+				return true
+			}
+		}
+		return false
+	})
+	_, ls := b.LeaseStatus()
+	for _, l := range ls {
+		if l.Resource == "gpu.vram" && (l.Owner != a || l.Worker == "" || l.Task != r.TaskID) {
+			t.Fatalf("lease should be owned by the requester with the worker as a note: %+v", l)
+		}
+	}
+
+	// another agent asks for the hardware exclusively and waits for it
+	done := make(chan LeaseResult, 1)
+	go func() {
+		res, _ := b.LeaseAcquire(other, LeaseParams{Resource: "gpu.vram", Exclusive: true, Reason: "profiling", WaitS: 3})
+		done <- res
+	}()
+	waitFor(t, "pending request", func() bool {
+		res, _ := b.LeaseStatus()
+		for _, x := range res {
+			if x.Name == "gpu.vram" && len(x.Pending) == 1 {
+				return true
+			}
+		}
+		return false
+	})
+	// the requester of the running work is told, and new delegations on that hardware wait
+	waitFor(t, "requester told", func() bool {
+		for _, e := range b.Inbox(a, nil).Items {
+			if e.Type == "message" && strings.Contains(string(e.Data), "needs exclusive access to gpu.vram") {
+				return true
+			}
+		}
+		return false
+	})
+	r2, _ := b.Delegate(a, DelegateParams{Role: "explorer", Task: "more"})
+	if r2.State != "busy" || !strings.Contains(r2.Reason, "being cleared for exclusive use by "+other) {
+		t.Fatalf("delegation should pause behind the pending request: %+v", r2)
+	}
+	// a requester cannot release work leases by hand; the worker ending does it
+	for _, l := range ls {
+		if l.Resource == "gpu.vram" {
+			if err := b.LeaseRelease(a, l.ID); err == nil {
+				t.Fatal("work lease released by hand")
+			}
+		}
+	}
+	if res := <-done; res.Granted {
+		t.Fatalf("should time out while the worker still runs: %+v", res)
 	}
 }

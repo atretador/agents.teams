@@ -31,6 +31,9 @@ type DelegateResult struct {
 	State   string `json:"state"` // running | queued | pending_approval | backlog | busy | denied
 	AgentID string `json:"agent_id,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// Warning lists the hardware the worker will hold and where that is shared with other work.
+	// It never blocks: only an exclusive hold (a profiling run) refuses the start.
+	Warning string `json:"warning,omitempty"`
 }
 
 func (b *Broker) chainOfLocked(caller string) []string {
@@ -197,8 +200,9 @@ func (b *Broker) Delegate(callerID string, p DelegateParams) (DelegateResult, er
 	t.State = model.TaskWorking
 	b.saveTask(t)
 	b.emit("task.created", caller.ID, t.ID, "", t)
+	warn := strings.Join(b.reserved[t.ID].notes, "; ")
 	go b.startWorker(t.ID)
-	return DelegateResult{TaskID: t.ID, State: "running"}, nil
+	return DelegateResult{TaskID: t.ID, State: "running", Warning: warn}, nil
 }
 
 func ruleReason(d policy.Decision) string {

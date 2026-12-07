@@ -36,6 +36,8 @@ const ICONS = {
   up: '<path d="m4 10 4-4 4 4"/>',
   down: '<path d="m4 6 4 4 4-4"/>',
   pause: '<path d="M5.5 3.5v9M10.5 3.5v9"/>',
+  lock: '<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/>',
+  cog: '<circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.9M8 12.3v1.9M1.8 8h1.9M12.3 8h1.9M3.6 3.6l1.3 1.3M11.1 11.1l1.3 1.3M12.4 3.6l-1.3 1.3M4.9 11.1l-1.3 1.3"/>',
   play: '<path d="M5 3.5v9l7-4.5-7-4.5Z"/>',
 };
 export function icon(name, size = 16) {

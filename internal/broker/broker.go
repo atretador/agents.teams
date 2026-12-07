@@ -88,6 +88,7 @@ func New(o Options) (*Broker, error) {
 		questions: map[string]*model.Question{}, ruleHist: map[int][]time.Time{}, reserved: map[string]reservation{},
 		leases: lease.New(o.Config.LeaseResources()), ctx: ctx, cancel: cancel,
 	}
+	b.leases.OnPending = b.onLeasePending
 	if fi, err := os.Stat(config.Path()); err == nil {
 		b.cfgMod = fi.ModTime()
 	}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -127,5 +128,22 @@ func TestFollowUpBoundary(t *testing.T) {
 	}
 	if strings.Join(ends, ",") != "ONE,TWO" {
 		t.Fatalf("ends %v", ends)
+	}
+}
+
+func TestArgsIsolation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := strings.Join(Args(adapter.Spec{Cwd: dir, Skills: []string{"/s/one", "/s/two"}, PiExtension: "/x.ts"}), " ")
+	for _, want := range []string{"--no-skills", "--no-prompt-templates", "--no-extensions", "--no-context-files",
+		"--skill /s/one", "--skill /s/two", "--append-system-prompt " + filepath.Join(dir, "AGENTS.md"), "-e /x.ts"} {
+		if !strings.Contains(a, want) {
+			t.Errorf("missing %q in %s", want, a)
+		}
+	}
+	if strings.Contains(strings.Join(Args(adapter.Spec{Cwd: t.TempDir()}), " "), "--append-system-prompt") {
+		t.Error("context file added without one in the project")
 	}
 }

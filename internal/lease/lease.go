@@ -18,6 +18,10 @@ type Manager struct {
 	leases    map[string]*model.Lease
 	next      int
 	now       func() time.Time
+	pending   []*model.PendingLease
+	// OnPending is called (on its own goroutine) when an exclusive request starts waiting
+	// (started) and when it stops, granted or not.
+	OnPending func(p model.PendingLease, started bool)
 }
 
 func New(res map[string]config.Resource) *Manager {
@@ -47,11 +51,44 @@ type Request struct {
 	// cannot refuse (an attached session that is already running a local model), so the
 	// resource shows as over-subscribed and new requests are turned away.
 	Force bool
+	// Soft grants the amount even when the resource is over-subscribed, so sharing is allowed
+	// and only reported; it is still refused while someone holds the resource exclusively
+	// (a profiling run needs the hardware to itself).
+	Soft bool
 	// Key and Slots apply to switched resources: a server that serves one model at a
 	// time. A lease is granted while every holder has the same Key and fewer than
 	// Slots of them hold it; a different Key waits until the resource is idle.
 	Key   string
 	Slots int
+	// Task and Worker are notes carried on the lease: what it was taken for, and which subagent
+	// is using it. A lease with a Worker ends when that worker does.
+	Task, Worker string
+}
+
+func (r Request) wantsExclusive(res config.Resource) bool {
+	return r.Exclusive || res.Kind == "exclusive"
+}
+
+// blockedByPendingLocked: an exclusive request that has been waiting longer than this one comes first,
+// so a resource being drained for it takes no new holders.
+func (m *Manager) blockedByPendingLocked(resource, owner string, since time.Time) *model.PendingLease {
+	for _, p := range m.pending {
+		if p.Resource == resource && p.Owner != owner && p.Since.Before(since) {
+			return p
+		}
+	}
+	return nil
+}
+
+// PendingFor returns the exclusive request waiting on resource that owner would queue behind, if any.
+func (m *Manager) PendingFor(resource, owner string) *model.PendingLease {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.blockedByPendingLocked(resource, owner, m.now().Add(time.Hour)); p != nil {
+		c := *p
+		return &c
+	}
+	return nil
 }
 
 func (m *Manager) usedLocked(name string) (used int, exclusiveHeld bool, holders []model.Lease) {
@@ -69,10 +106,13 @@ func (m *Manager) usedLocked(name string) (used int, exclusiveHeld bool, holders
 }
 
 // tryLocked returns the granted amount (0 = not now).
-func (m *Manager) tryLocked(r Request) (int, error) {
+func (m *Manager) tryLocked(r Request, since time.Time) (int, error) {
 	res, ok := m.resources[r.Resource]
 	if !ok {
 		return 0, fmt.Errorf("unknown resource %q", r.Resource)
+	}
+	if !r.Force && m.blockedByPendingLocked(r.Resource, r.Owner, since) != nil {
+		return 0, nil
 	}
 	if r.Force {
 		if r.Amount <= 0 {
@@ -83,6 +123,9 @@ func (m *Manager) tryLocked(r Request) (int, error) {
 	used, excl, holders := m.usedLocked(r.Resource)
 	if excl {
 		return 0, nil
+	}
+	if r.Soft && res.Kind == "counted" {
+		return max(r.Amount, 1), nil
 	}
 	if res.Kind == "switched" {
 		if r.Exclusive { // the whole server: only when idle
@@ -149,9 +192,26 @@ func (m *Manager) Acquire(r Request) (*model.Lease, []model.Lease, error) {
 		timer = time.AfterFunc(r.Wait, func() { m.cond.Broadcast() })
 		defer timer.Stop()
 	}
+	since := m.now()
+	var mine *model.PendingLease
+	defer func() {
+		if mine == nil {
+			return
+		}
+		for i, p := range m.pending {
+			if p == mine {
+				m.pending = append(m.pending[:i], m.pending[i+1:]...)
+				break
+			}
+		}
+		if m.OnPending != nil {
+			go m.OnPending(*mine, false)
+		}
+		m.cond.Broadcast()
+	}()
 	for {
 		m.expireLocked()
-		amt, err := m.tryLocked(r)
+		amt, err := m.tryLocked(r, since)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -160,6 +220,7 @@ func (m *Manager) Acquire(r Request) (*model.Lease, []model.Lease, error) {
 			now := m.now()
 			l := &model.Lease{ID: fmt.Sprintf("l-%d", m.next), Resource: r.Resource, Amount: amt,
 				Exclusive: r.Exclusive || m.resources[r.Resource].Kind == "exclusive", Owner: r.Owner, Reason: r.Reason,
+				Task: r.Task, Worker: r.Worker,
 				Key: r.Key, Slots: r.Slots, AcquiredAt: now, ExpiresAt: now.Add(r.TTL)}
 			m.leases[l.ID] = l
 			return l, nil, nil
@@ -167,6 +228,14 @@ func (m *Manager) Acquire(r Request) (*model.Lease, []model.Lease, error) {
 		if r.Wait <= 0 || !m.now().Before(deadline) {
 			_, _, holders := m.usedLocked(r.Resource)
 			return nil, holders, nil
+		}
+		if mine == nil && r.wantsExclusive(m.resources[r.Resource]) {
+			m.next++
+			mine = &model.PendingLease{ID: fmt.Sprintf("p-%d", m.next), Resource: r.Resource, Owner: r.Owner, Reason: r.Reason, Since: since}
+			m.pending = append(m.pending, mine)
+			if m.OnPending != nil {
+				go m.OnPending(*mine, true)
+			}
 		}
 		m.cond.Wait()
 	}
@@ -178,18 +247,19 @@ func (m *Manager) Check(r Request) (bool, []model.Lease, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.expireLocked()
-	amt, err := m.tryLocked(r)
+	amt, err := m.tryLocked(r, m.now())
 	_, _, holders := m.usedLocked(r.Resource)
 	return amt > 0, holders, err
 }
 
-// Reown hands leases to a new owner (a reservation becoming a worker's).
-func (m *Manager) Reown(ids []string, owner string) {
+// SetWorker notes which subagent now uses these leases (a reservation becoming a worker's).
+// The owner stays whoever asked for the work.
+func (m *Manager) SetWorker(ids []string, worker string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, id := range ids {
 		if l, ok := m.leases[id]; ok {
-			l.Owner = owner
+			l.Worker = worker
 		}
 	}
 }
@@ -245,14 +315,15 @@ func (m *Manager) Release(id string) (model.Lease, bool) {
 	return *l, true
 }
 
-// ReleaseOwner drops every lease held by owner and returns them.
-func (m *Manager) ReleaseOwner(owner string) []model.Lease {
+// ReleaseFor drops what goes when agent id goes: leases it uses as a worker, and leases it took
+// for itself. Leases it requested for its workers stay until those workers end.
+func (m *Manager) ReleaseFor(id string) []model.Lease {
 	m.mu.Lock()
 	var out []model.Lease
-	for id, l := range m.leases {
-		if l.Owner == owner {
+	for lid, l := range m.leases {
+		if l.Worker == id || (l.Owner == id && l.Worker == "" && l.Task == "") {
 			out = append(out, *l)
-			delete(m.leases, id)
+			delete(m.leases, lid)
 		}
 	}
 	m.mu.Unlock()
@@ -312,6 +383,11 @@ func (m *Manager) Status() ([]model.Resource, []model.Lease) {
 			holders = []model.Lease{}
 		}
 		mr := model.Resource{Name: n, Kind: r.Kind, Total: r.Total, Used: used, Reserved: r.Reserved, Unit: r.Unit, Note: r.Note, Holders: holders}
+		for _, p := range m.pending {
+			if p.Resource == n {
+				mr.Pending = append(mr.Pending, *p)
+			}
+		}
 		if r.Kind == "switched" {
 			// total is the serving model's slots (1 when idle or held whole)
 			mr.Total = 1

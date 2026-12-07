@@ -33,6 +33,7 @@ type Spec struct {
 	Model        string
 	Cwd          string
 	Profile      Profile
+	Skills       []string          // the only skills the worker may load (pi); nothing is discovered from the home directory
 	SystemAppend string            // role guidance appended to the harness system prompt
 	Env          map[string]string // extra env for the child (AT_AGENT_ID, AT_SOCKET, ...)
 	// ResumeSession, if set, resumes a previous harness session id instead of starting fresh.
