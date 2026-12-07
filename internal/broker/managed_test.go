@@ -48,8 +48,8 @@ func (f *fakeUnswarm) saw(call string) bool {
 	return false
 }
 
-// A managed model's runtime is started before its worker runs, and stopped once the worker
-// is gone. An unmanaged model never touches the CLI.
+// A managed model's runtime is never started by the broker (the model server loads it on the first
+// request), and is stopped once the worker is gone. An unmanaged model never touches the CLI.
 func TestManagedRuntimeStartsAndStops(t *testing.T) {
 	fu := &fakeUnswarm{status: "stopped", queue: `{"processing":[],"waiting":[]}`}
 	old := unswarmRun
@@ -72,10 +72,12 @@ func TestManagedRuntimeStartsAndStops(t *testing.T) {
 	if r.State != "running" {
 		t.Fatalf("managed worker did not start: %+v", r)
 	}
-	waitFor(t, "runtime started", func() bool { return fu.saw("runtimes start A") })
 
 	// the worker finishes and exits: nothing else occupies the model, so the runtime is stopped
 	waitFor(t, "runtime stopped", func() bool { return fu.saw("runtimes stop A") })
+	if fu.saw("runtimes start A") {
+		t.Fatal("the broker started the runtime itself")
+	}
 
 	before := len(fu.calls)
 	if r2, _ := b.Delegate(me, DelegateParams{Role: "tester", Task: "b"}); r2.State != "running" {
@@ -174,5 +176,36 @@ func TestAttachedAgentSurvivesRestart(t *testing.T) {
 	}
 	if b.agents[dead] != nil {
 		t.Fatalf("agent whose process is gone was restored")
+	}
+}
+
+// When the first model's worker fails to start and the task falls back to the next model, the
+// capacity reserved for the first one is released, not held for the life of the task.
+func TestFailedStartReleasesCapacity(t *testing.T) {
+	b, ads := newTestBrokerWith(t, func(c *config.Config) {
+		c.Resources["gpu.vram"] = config.Resource{Kind: "counted", Total: 16, Unit: "GiB"}
+		c.Classes["lp"] = "local"
+		c.Providers["lp"] = config.Provider{Type: "local"}
+		c.Models["lp:Q"] = config.Model{Harness: map[string]string{"pi": "lp/Q"}, Uses: map[string]int{"gpu.vram": 14}}
+		c.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only",
+			Models: config.RoleModels{{Model: "lp:Q", Harness: "pi", Priority: 0}, {Model: "anthropic:sonnet", Harness: "claude", Priority: 1}}}
+	})
+	ads["pi"].failStart = true
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	r, err := b.Delegate(me, DelegateParams{Role: "explorer", Task: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "fell back to the claude worker", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		tk := b.tasks[r.TaskID]
+		return tk != nil && strings.HasPrefix(tk.Model, "claude:")
+	})
+	_, ls := b.leases.Status()
+	for _, l := range ls {
+		if l.Resource == "gpu.vram" {
+			t.Fatalf("capacity for the model that failed to start is still held: %+v", l)
+		}
 	}
 }

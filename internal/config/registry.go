@@ -49,7 +49,7 @@ type Model struct {
 	AutoLease *bool  `toml:"auto_lease,omitempty" json:"auto_lease,omitempty"`
 	Attached  string `toml:"attached,omitempty" json:"attached,omitempty"` // your own sessions on it count: never | working (default) | always
 	Note      string `toml:"note,omitempty" json:"note,omitempty"`
-	// Managed lets the broker load the model's runtime before a worker starts and stop it when the
+	// Managed lets the broker stop the model's runtime when the
 	// last worker on it is gone. Nil = the broker does not touch the runtime.
 	Managed *Managed `toml:"managed,omitempty" json:"managed,omitempty"`
 }

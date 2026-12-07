@@ -15,8 +15,9 @@ import (
 	"github.com/atretador/agents.teams/internal/config"
 )
 
-// Managed models: a local model whose runtime the broker starts before a worker needs it and
-// stops once the last worker on it is gone (config: [models."..."] managed = { broker, runtime }).
+// Managed models: a local model whose runtime the broker stops once nothing uses it any more
+// (config: [models."..."] managed = { broker, runtime }). The broker never starts a runtime: the
+// model server loads it when the first request reaches it, which is its own job.
 // The broker names an entry under [brokers] (type, url); its API key is kept apart in the config
 // dir. Only the "unswarm" type exists so far; it drives the `unswarm` CLI. Unmanaged models are
 // never touched here.
@@ -129,13 +130,7 @@ func (b *Broker) BrokerTest(name string, ov *config.Broker) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-const (
-	runtimeReadyWait = 3 * time.Minute
-	runtimePoll      = 3 * time.Second
-)
-
-// runtimeMu serialises starts and stops of managed runtimes, so a stop cannot land just after
-// a new worker decided the runtime was ready.
+// runtimeMu serialises runtime stops and the checks that precede them.
 var runtimeMu sync.Mutex
 
 // managedLocked returns the runtime a model entry needs, or the zero value when it is not managed. An empty runtime in the config means the model's own name.
@@ -149,52 +144,6 @@ func (b *Broker) managedLocked(entry string) config.Managed {
 		m.Runtime = t.Model[strings.Index(t.Model, ":")+1:]
 	}
 	return m
-}
-
-// ensureModel makes sure a managed model's runtime is ready. It runs outside b.mu, before a worker
-// starts, and is a no-op for unmanaged models.
-func (b *Broker) ensureModel(entry string) error {
-	b.mu.Lock()
-	m := b.managedLocked(entry)
-	b.mu.Unlock()
-	if m.Runtime == "" {
-		return nil
-	}
-	c, err := b.brokerConn(m.Broker)
-	if err != nil {
-		return err
-	}
-	runtimeMu.Lock()
-	defer runtimeMu.Unlock()
-	return ensureUnswarmRuntime(c, m.Runtime)
-}
-
-func ensureUnswarmRuntime(c brokerConn, rt string) error {
-	status, err := unswarmStatus(c, rt)
-	if err != nil {
-		return err
-	}
-	if status == "ready" {
-		return nil
-	}
-	if out, err := unswarmRun(c, "runtimes", "start", rt); err != nil {
-		return fmt.Errorf("unswarm runtimes start %s: %v: %s", rt, err, out)
-	}
-	deadline := time.Now().Add(runtimeReadyWait)
-	for time.Now().Before(deadline) {
-		status, err = unswarmStatus(c, rt)
-		if err != nil {
-			return err
-		}
-		switch status {
-		case "ready":
-			return nil
-		case "error":
-			return fmt.Errorf("runtime %s went to error while starting", rt)
-		}
-		time.Sleep(runtimePoll)
-	}
-	return fmt.Errorf("runtime %s not ready after %s (status %q)", rt, runtimeReadyWait, status)
 }
 
 func unswarmStatus(c brokerConn, rt string) (string, error) {

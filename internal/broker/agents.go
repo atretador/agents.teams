@@ -201,10 +201,6 @@ func (b *Broker) startWorker(taskID string) {
 
 	var lastErr error
 	for i, cand := range cands {
-		if err := b.ensureModel(cand); err != nil { // a managed runtime must be up before its worker starts
-			lastErr = err
-			continue
-		}
 		b.mu.Lock()
 		var leases []string
 		if i == 0 && hasRes && cand == res.entry {

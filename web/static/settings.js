@@ -332,14 +332,14 @@ function leaseDialog(key, m) {
   document.body.append(dlg); dlg.showModal();
 }
 
-// ---- broker-managed local models: the broker starts the runtime before a worker uses the model
-// and stops it when the last worker is gone. Only local models can be managed.
+// ---- broker-managed local models: the broker stops the runtime when nothing uses it any more
+// (the model server starts it on the first request). Only local models can be managed.
 function brokerCell(key, m) {
   const names = Object.keys(draft.brokers || {}), on = !!m.managed;
   if (!on && !names.length) return h('span', { class: 'dim', title: 'Add a broker on the Brokers tab first' }, 'none defined');
   const dflt = key.slice(key.indexOf(':') + 1);
   const toggle = h('span', { class: 'switch lease-toggle' + (on ? ' on' : ''), role: 'switch', 'aria-checked': String(on),
-    title: on ? 'Managed: started before a worker uses it, stopped when idle' : 'Not managed',
+    title: on ? 'Managed: stopped when idle (the model server starts it on demand)' : 'Not managed',
     onclick: () => { if (on) { delete m.managed; bump(); render(); } else { m.managed = { broker: names[0] }; bump(); render(); managedDialog(key, m); } } },
     icon('lock', 14), h('span', { class: 'track' }));
   const cog = h('button', { class: 'small', title: on ? 'Broker and runtime' : 'Turn on to edit', disabled: !on, onclick: () => managedDialog(key, m) }, icon('cog', 14));
@@ -367,7 +367,7 @@ function managedDialog(key, m) {
     !names.includes(m.managed.broker) && h('option', { value: m.managed.broker, selected: true }, m.managed.broker + ' (missing)'));
   const dlg = h('dialog', null,
     h('h2', null, 'Broker-managed: ' + key),
-    h('p', { class: 'lede' }, 'The broker starts this model\'s runtime before a worker uses it, checks it is ready, and stops it when the last worker is gone.'),
+    h('p', { class: 'lede' }, 'The model server starts this runtime when a request reaches it. The broker stops it once the last worker is gone and nothing is in flight or queued.'),
     field('Broker', brokerSel), field('Runtime', list, 'Default = a runtime named like the model.'), out,
     h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '12px' } }, h('button', { class: 'primary', onclick: () => dlg.close() }, 'Done')));
   dlg.addEventListener('close', () => { dlg.remove(); render(); });
@@ -471,7 +471,7 @@ function brokers() {
   const bs = draft.brokers ||= {}, addIn = h('input', { type: 'text', placeholder: 'name, e.g. gpu-box' });
   const usedBy = n => Object.keys(draft.models).filter(k => draft.models[k].managed?.broker === n);
   return h('div', null,
-    h('p', { class: 'lede' }, 'A broker is a server that loads and unloads local models. On the Models tab, switch a local model to managed and pick a broker: its runtime is started and health-checked before a worker uses it, and stopped when the last worker is done.'),
+    h('p', { class: 'lede' }, 'A broker is a server that loads and unloads local models. On the Models tab, switch a local model to managed and pick a broker: its runtime is stopped when the last worker is done and the server is idle. Starting is left to the model server, which loads a runtime on the first request.'),
     Object.keys(bs).length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
       h('thead', null, h('tr', null, ['name', 'type', 'address', 'stop when idle', 'key', 'models', ''].map(x => h('th', null, x)))),
       h('tbody', null, Object.keys(bs).sort().map(n => {

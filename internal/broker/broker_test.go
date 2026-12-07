@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,10 +19,11 @@ import (
 
 // fake adapter: each prompt produces a turn whose final text echoes the prompt.
 type fakeAdapter struct {
-	harness string
-	mu      sync.Mutex
-	specs   []adapter.Spec
-	ask     bool // emit a harness question on the first turn
+	harness   string
+	mu        sync.Mutex
+	specs     []adapter.Spec
+	ask       bool // emit a harness question on the first turn
+	failStart bool // Start returns an error (the model server is down)
 }
 
 type fakeWorker struct {
@@ -36,7 +38,11 @@ func (a *fakeAdapter) Harness() string { return a.harness }
 func (a *fakeAdapter) Start(ctx context.Context, s adapter.Spec) (adapter.Worker, error) {
 	a.mu.Lock()
 	a.specs = append(a.specs, s)
+	fail := a.failStart
 	a.mu.Unlock()
+	if fail {
+		return nil, fmt.Errorf("model server down")
+	}
 	w := &fakeWorker{ev: make(chan adapter.Event, 100), ask: a.ask}
 	w.ev <- adapter.Event{Kind: adapter.EvSession, Session: "sess-" + s.AgentID}
 	return w, nil

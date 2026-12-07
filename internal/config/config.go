@@ -33,7 +33,7 @@ type Config struct {
 	Workers    Workers               `toml:"workers" json:"workers"`
 	Discovered map[string]ProvInfo   `toml:"-" json:"discovered,omitempty"`              // providers found in pi's models.json, read-only
 	Installed  map[string]bool       `toml:"-" json:"installed,omitempty"`               // harness -> its binary is on PATH, read-only
-	Brokers    map[string]Broker     `toml:"brokers,omitempty" json:"brokers,omitempty"` // model-runtime servers that start and stop local models; API keys are kept apart (see broker/managed.go)
+	Brokers    map[string]Broker     `toml:"brokers,omitempty" json:"brokers,omitempty"` // model-runtime servers whose idle runtimes the broker stops; API keys are kept apart (see broker/managed.go)
 }
 
 // BrokerTypes are the kinds of model-runtime server a broker entry can talk to.

@@ -97,9 +97,9 @@ unit = "GiB"
 reserved = 0        # VRAM your local inference server keeps loaded
 ```
 
-## Brokers: start and stop local models on demand
+## Brokers: stop local models when they are idle
 
-A broker is a server that loads and unloads local model runtimes (today:
+A broker is a server that runs local model runtimes and loads them on demand (today:
 unswarm, driven through its CLI, which must be on `PATH`).
 Define one under Settings → Brokers (address, API key, idle time), then switch a
 local model to *managed* on the Models tab and pick its broker and runtime:
@@ -115,10 +115,10 @@ harness = { pi = "local/qwen" }
 managed = { broker = "homelab", runtime = "qwen" }   # runtime empty = the model's own name
 ```
 
-Before a worker starts on a managed model the broker checks the runtime is ready
-and starts it if not (falling back to the role's next model on failure). When the
-last worker on it is gone and nothing is in flight or queued on the server, the
-broker waits `idle_stop`, checks again, and stops it. API keys are stored per
+The broker never starts a runtime: the model server loads it when the first
+request reaches it. When the last worker on a managed model is gone and nothing
+is in flight or queued on the server, the broker waits `idle_stop`, checks again,
+and stops the runtime. API keys are stored per
 broker in `~/.config/agents-teams/brokers/<name>.key` (mode 0600), never in
 `config.toml` and never sent back to the dashboard.
 
