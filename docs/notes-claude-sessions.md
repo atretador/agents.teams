@@ -1,4 +1,4 @@
-# Gaps found delegating from a Claude Code session (2026-12-07, SoaringGaia)
+# Gaps found delegating from a Claude Code session (2026-12-07, a game project)
 
 Found while a Claude session ran M3 work through `implementer-light` (pi workers, local Qwen). Each item says what
 happened, why, and a suggested change. Items 1, 2, 3 and 4 are fixed in the code already (see git log); 5 to 7 are open.
@@ -45,6 +45,6 @@ happened, why, and a suggested change. Items 1, 2, 3 and 4 are fixed in the code
 ## Observations on the worker (not broker issues)
 
 - The model did well on mid-size, test-shaped work; the failures above came from the service, not from it.
-- Workers should commit and write partial results early; the SoaringGaia prompts now say so.
+- Workers should commit and write partial results early; the project's prompts now say so.
 - Long runs (SimLab 12-cycle scenarios, 5 to 10 minutes under a 4-thread cap) should be started in the background
   with output to a file; a prompt hint for the role may be worth adding to the role text.

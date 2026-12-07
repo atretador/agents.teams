@@ -94,6 +94,11 @@ Task states: `backlog`, `queued`, `pending_approval`, `working`, `needs_user`, `
 | `config.get` | `{}` | `{config: Config (JSON form), toml: string}` |
 | `config.put` | `{toml}` | `{config}` — validates, writes the file, reloads |
 | `config.set` | `{path: "policy.master", value: any}` | `{config}` — dotted path into the JSON form |
+| `brokers.get` | `{}` | `{brokers: [{name, key_set}]}` — whether each broker has a key stored; the key itself is never returned |
+| `brokers.key.set` | `{name, key}` | `{}` — stores the key (mode 0600) under the config dir; empty key removes it |
+| `brokers.test` | `{name, broker?: {type, url}}` | `{output}` — runs the backend's connection test; `broker` tests unsaved settings |
+| `brokers.runtimes` | `{name, broker?: {type, url}}` | `{runtimes: [{name, status}]}` — the runtimes the broker offers |
+| `managed.status` | `{broker, runtime}` | `{status}` — a runtime's status (`ready`, `starting`, `error`, ...) |
 | `export` | `{since?: RFC3339, types?: [string]}` | streamed JSONL is CLI-only; RPC returns `{events: [Event]}` (max 10000) |
 
 ## Server-sent events

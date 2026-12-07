@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -107,7 +108,11 @@ func (s *Server) handler(tcp bool) http.Handler {
 	})
 	mux.HandleFunc("/events", s.sse)
 	if s.Web != nil {
-		mux.Handle("/", http.FileServer(http.FS(s.Web)))
+		fsrv := http.FileServer(http.FS(s.Web))
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-cache") // embedded files carry no mtime: without this a browser keeps stale modules after an upgrade
+			fsrv.ServeHTTP(w, r)
+		}))
 	}
 	if !tcp {
 		return mux
@@ -123,13 +128,45 @@ func (s *Server) handler(tcp bool) http.Handler {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			if o := r.Header.Get("Origin"); o != "" && !strings.HasPrefix(o, "http://127.0.0.1") && !strings.HasPrefix(o, "http://localhost") {
+			if !originOK(r) {
 				http.Error(w, "bad origin", http.StatusForbidden)
 				return
 			}
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// loopbackHost reports whether a host (with or without port) is exactly a loopback name.
+func loopbackHost(hostport string) bool {
+	h := hostport
+	if i := strings.LastIndex(h, ":"); i >= 0 && !strings.HasSuffix(h, "]") {
+		h = h[:i]
+	}
+	switch strings.Trim(h, "[]") {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
+}
+
+// originOK rejects cross-site requests to the dashboard API: the Origin, when sent, must be a
+// loopback host (exact match, so localhost.evil.com fails), and so must the Host header, which
+// stops DNS rebinding. A broker deliberately listening on a non-loopback address skips the Host
+// check, since its users reach it by that name.
+func originOK(r *http.Request) bool {
+	if o := r.Header.Get("Origin"); o != "" {
+		u, err := url.Parse(o)
+		if err != nil || !loopbackHost(u.Host) {
+			return false
+		}
+	}
+	if lh, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		if ta, ok := lh.(*net.TCPAddr); ok && ta.IP.IsLoopback() && !loopbackHost(r.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

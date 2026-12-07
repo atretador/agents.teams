@@ -39,6 +39,12 @@ Daemon:
   mcp                            stdio MCP server for Claude Code / opencode
   dashboard                      open the dashboard in the browser
 
+Setup:
+  install [claude] [pi] [opencode | all] [--no-service] [--dry-run]
+                                 install the systemd user service and wire the named harnesses
+                                 (MCP server / extension + skill); safe to re-run
+  uninstall [claude] [pi] [opencode | all] [--no-service] [--dry-run]
+
 Overview:
   status                         agents, open tasks, leases, approvals, #ops
   agents [--all]                 list agents
@@ -86,6 +92,11 @@ func main() {
 	switch cmd {
 	case "serve":
 		if err := serve(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "install", "uninstall":
+		if err := cmdInstall(rest, cmd == "uninstall"); err != nil {
 			log.Fatal(err)
 		}
 		return

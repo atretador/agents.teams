@@ -1,7 +1,7 @@
 # agents.teams
 
 A local broker that lets **Claude Code, pi and opencode** sessions delegate work to
-each other, message each other, and share the machine's GPU and CPU, under rules
+each other, message each other, and share the machine's GPU, CPU and RAM, under rules
 you control live from a CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/agents.away).
 
 - **Any direction:** a pi session can hand implementation to a Claude worker,
@@ -17,7 +17,9 @@ you control live from a CLI and a web dashboard. Sibling of [agents.away](https:
   - There is a master off switch.
   - Requests that need approval pop a desktop notification with Allow / Block /
     Always allow buttons.
-- **Shared resources:** GPU and CPU-thread leases. A whole-GPU lease holds back
+- **Shared resources:** GPU, CPU-thread and RAM leases, so parallel sessions
+  stop piling builds and test runs onto the same machine
+  ([Leases](#leases-sharing-the-machine)). A whole-GPU lease holds back
   local-model workers until it is released.
 - **Dashboard:** a kanban board where each card is a task with its own thread.
   It also shows live transcripts, `#ops`, the lease bars, approvals and all
@@ -35,12 +37,31 @@ Design: [docs/DESIGN.md](docs/DESIGN.md). Wire protocol: [docs/API.md](docs/API.
 
 ## Install
 
+From a release binary or `go install` (Linux with systemd; elsewhere pass `--no-service` and run `agents-teams serve` yourself):
+
 ```sh
-./install.sh                           # binary → ~/.local/bin, systemd user service, pi extension copy
-./install.sh --claude --pi --opencode  # also wire each harness (MCP server / pi extension + skill)
-./install.sh --uninstall --claude --pi --opencode
+go install github.com/atretador/agents.teams/cmd/agents-teams@latest   # or download a release binary
+agents-teams install claude            # service + Claude Code: MCP server and skill
+agents-teams install pi opencode       # any mix of claude, pi, opencode (or `all`)
+agents-teams install --dry-run all     # print what it would do
+agents-teams uninstall all
 agents-teams dashboard                 # opens http://127.0.0.1:7878/?token=…
 ```
+
+`install` writes the systemd user unit, the pi extension copy and each harness's
+skill from files embedded in the binary, and registers the MCP server through the
+harness's own CLI (`claude mcp add`, `pi install`, `opencode mcp add`). It is safe
+to re-run, backs up opencode's config first, and skips a harness whose CLI is not
+installed. Re-running restarts the broker, which interrupts live workers.
+
+From a checkout, `./install.sh [--claude] [--pi] [--opencode]` builds the binary
+into `~/.local/bin` and then does the same (`--uninstall`, `--no-service`,
+`--dry-run` also work).
+
+The dashboard listens on `127.0.0.1` only and its API needs the token in
+`~/.config/agents-teams/token`. The `dashboard` command puts the token in the
+URL, so it ends up in browser history; the page does not need it after loading.
+Requests with a non-loopback `Origin` or `Host` are refused.
 
 Config: `~/.config/agents-teams/config.toml` (written with defaults on first
 run). Edit it with `agents-teams config edit`, on the dashboard, or with
@@ -58,9 +79,10 @@ work itself; your own delegations queue. The defaults under provider `local` are
 placeholders: replace them with your own. See
 [DESIGN §8c](docs/DESIGN.md#8c-model-registry-and-capacity).
 
-The other default resources are `cpu.threads` (this machine's thread count) and
-one exclusive `gpu`, which pauses local models while held. To track VRAM too,
-add a counted resource with your card's size (a model can then `uses` some):
+The default resources are `cpu.threads` (this machine's thread count), `ram`
+(its memory, in GiB) and one exclusive `gpu`, which pauses local models while
+held. To track VRAM too, add a counted resource with your card's size (a model
+can then `uses` some):
 
 ```toml
 [resources."gpu.vram"]
@@ -69,6 +91,92 @@ total = 24          # GiB on your GPU
 unit = "GiB"
 reserved = 0        # VRAM your local inference server keeps loaded
 ```
+
+## Brokers: start and stop local models on demand
+
+A broker is a server that loads and unloads local model runtimes (today:
+unswarm, driven through its CLI, which must be on `PATH`).
+Define one under Settings → Brokers (address, API key, idle time), then switch a
+local model to *managed* on the Models tab and pick its broker and runtime:
+
+```toml
+[brokers.homelab]
+type = "unswarm"
+url = "http://localhost:22301"   # empty = the CLI's own address
+idle_stop = "2m"                 # stop a runtime after it has been unused this long
+
+[models."local:qwen"]
+harness = { pi = "local/qwen" }
+managed = { broker = "homelab", runtime = "qwen" }   # runtime empty = the model's own name
+```
+
+Before a worker starts on a managed model the broker checks the runtime is ready
+and starts it if not (falling back to the role's next model on failure). When the
+last worker on it is gone and nothing is in flight or queued on the server, the
+broker waits `idle_stop`, checks again, and stops it. API keys are stored per
+broker in `~/.config/agents-teams/brokers/<name>.key` (mode 0600), never in
+`config.toml` and never sent back to the dashboard.
+
+## Leases: sharing the machine
+
+The problem this exists for: several agent sessions work on the same machine at
+once, and each one decides on its own to run the test suite, a big
+build or a local model. Ten agents each starting `dotnet test` or `cargo test`
+use every core, and a handful of test hosts or model loads exhaust RAM until the
+kernel's OOM killer takes out something important (often the session that was
+doing real work, or your desktop). No single agent did anything wrong; nothing
+coordinated them.
+
+A **lease** is a claim on part of a shared resource. Before heavy work an agent
+asks the broker for an amount, is told how much it got, works within that, and
+releases it:
+
+```sh
+agents-teams lease acquire ram --amount 6 --wait 120 "dotnet test, ~6 GiB"
+agents-teams lease acquire cpu.threads --amount 8 --min 4 "full build"
+systemd-run --user --scope -p CPUQuota=800% -p MemoryMax=6G -- dotnet test -m:8
+agents-teams lease release <lease id>   # the id comes from acquire / lease status
+```
+
+Agents use the same calls as MCP tools (`at_lease_acquire`, `at_lease_renew`,
+`at_lease_release`, `at_lease_status`), and the bundled skills tell them to.
+
+- **Pools:** counted resources (`cpu.threads`, `ram`, `gpu.vram`, anything you
+  name) hold a total; an exclusive resource (`gpu`) has one holder at a time.
+  When there is not enough left, `--wait` queues the request, and `--min` accepts
+  a smaller grant (4 threads instead of 8) instead of waiting.
+- **Headroom for you:** `reserved` on a resource is held back from agents. With 64
+  GiB and 40 threads, `reserved = 14` on `ram` and `reserved = 8` on
+  `cpu.threads` leaves agents 50 GiB and 32 threads, and your desktop the rest.
+- **They clean up:** a lease expires after its TTL unless renewed and is released
+  when its owner exits, so a crashed session does not hold RAM forever.
+- **Local models are leased for you:** put `uses = { "ram" = 20, "gpu.vram" = 14 }`
+  on a model and every busy worker on it holds that automatically; a model with
+  no room is skipped for the role's next model, or the delegation is told `busy`.
+- **Visible:** the dashboard shows every pool and holder, and each grant and
+  release is posted to `#ops`.
+
+```toml
+[resources.ram]
+kind = "counted"
+total = 62            # GiB
+unit = "GiB"
+reserved = 14         # kept free for you and the OS
+
+[resources."cpu.threads"]
+kind = "counted"
+total = 40
+unit = "threads"
+reserved = 8
+```
+
+**Limits:** for workers the broker starts, it enforces leases itself (a model's
+`uses` and `limit` decide whether a worker may start). For your own attached
+sessions they are cooperative: a lease is a promise the agent makes, and nothing
+stops a process that ignores it. Wrap heavy commands in
+`systemd-run --user --scope -p CPUQuota=… -p MemoryMax=…` with the granted amount
+for a hard cap. Leases coordinate agents that follow the rules; they are not a
+sandbox.
 
 ## How each harness takes part
 
@@ -118,6 +226,15 @@ Run a sandboxed broker without touching your real setup:
 `AT_CONFIG_DIR=… AT_DATA_DIR=… AT_SOCKET=… agents-teams serve`.
 
 ## Known limits
+
+- **Delegating from a shell inside a Claude session** (`agents-teams delegate`
+  without `--agent`) attributes the task to you, so results and questions do not
+  reach that session. Use the MCP tools, or pass `--agent`.
+- **`agents-teams wait`** wakes on every tool event; it cannot yet block until a
+  task finishes. Claude sessions get messages only while a background
+  `wait --agent <id>` runs (or via `poke`).
+- **A worker killed by an engine restart** can end its task as `completed` with
+  a half-written answer; there is no `interrupted` state yet.
 
 - **Identity is trusted.** Anything running as your user can claim to be any
   agent, or the user, on the unix socket. Policy is guard rails against agents
