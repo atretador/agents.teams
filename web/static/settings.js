@@ -308,7 +308,7 @@ function leaseCell(key, m) {
   return h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, toggle, cog,
     on ? (uses.length ? uses.map(([r, v]) => h('span', { class: 'tag' }, `${r} ${v}`)) : h('span', { class: 'dim' }, 'nothing chosen')) : null);
 }
-function leaseDialog(key, m) {
+function leaseDialog(key, m, prov) {
   const res = countedRes(), pick = { ...(m.uses || {}) };
   const rows = res.map(([name, r]) => {
     const avail = r.total - (r.reserved || 0), on = pick[name] > 0;
@@ -320,14 +320,16 @@ function leaseDialog(key, m) {
       h('span', { class: 'sub' }, `of ${avail}${r.unit ? ' ' + r.unit : ''}${r.note ? ' · ' + r.note : ''}`));
   });
   const dlg = h('dialog', null,
-    h('h2', null, 'Auto-lease: ' + key),
-    h('p', { class: 'lede' }, 'While a worker on this model is busy, the broker holds this hardware for it automatically. Nothing is reserved while it is idle. Models on a cloud provider usually need none.'),
+    h('h2', null, (prov ? 'Provider hardware: ' : 'Auto-lease: ') + key),
+    h('p', { class: 'lede' }, prov
+      ? 'The engine behind this provider\'s models. While a worker on any of them is busy, the broker holds this hardware once, however many of its models are in use at the same time. Nothing is reserved while all are idle.'
+      : 'While a worker on this model is busy, the broker holds this hardware for it automatically. Nothing is reserved while it is idle. Models on a cloud provider usually need none.'),
     rows.length ? rows : h('div', { class: 'empty' }, 'No counted resources yet. Add one (e.g. cpu.threads, gpu.vram) in Limits & resources.'),
     h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '12px' } },
       h('button', { onclick: () => dlg.close() }, 'Cancel'),
       h('button', { class: 'primary', onclick: () => {
         m.uses = Object.fromEntries(Object.entries(pick).filter(([, v]) => v > 0));
-        if (!Object.keys(m.uses).length) m.auto_lease = false;
+        if (!prov && !Object.keys(m.uses).length) m.auto_lease = false;
         dlg.close(); render();
       } }, 'Save')));
   dlg.addEventListener('close', () => dlg.remove());
@@ -421,9 +423,10 @@ function providerCard(p, keys, cols) {
       h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!pv.one_at_a_time, onchange: e => { pv.one_at_a_time = e.target.checked; bump(); } }), 'serves one model at a time'),
       lf('Paused by', h('input', { type: 'text', value: (pv.blocked_by || []).join(', '), placeholder: 'none', style: { width: '90px' },
         oninput: e => { pv.blocked_by = e.target.value.split(',').map(x => x.trim()).filter(Boolean); bump(); } }), 'exclusive leases, e.g. gpu'),
-      lf('Hardware', h('input', { type: 'text', value: Object.entries(pv.uses || {}).map(([r, v]) => r + '=' + v).join(', '), placeholder: 'none', style: { width: '170px' },
-        oninput: e => { pv.uses = Object.fromEntries(e.target.value.split(',').map(x => x.split('=').map(y => y.trim())).filter(([r, v]) => r && +v > 0).map(([r, v]) => [r, +v])); bump(); } }),
-        'held once while any of its models is busy, e.g. gpu.vram=20')),
+      lf('Hardware', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } },
+        h('button', { class: 'small', title: 'Choose the hardware the provider holds once while any of its models is busy', onclick: () => leaseDialog(p, pv, true) }, icon('cog', 14)),
+        Object.entries(pv.uses || {}).filter(([, v]) => v > 0).map(([r, v]) => h('span', { class: 'tag' }, `${r} ${v}`))),
+        'held once for all its models')),
     keys.length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
       h('thead', null, h('tr', null, ['model', 'type', 'limit', ...cols.map(x => x + ' (name it uses)'), 'auto-lease', 'broker', 'now', 'roles', ''].map(x => h('th', null, x)))),
       h('tbody', null, keys.map(k => modelRow(k, draft.models[k], cols, pv.type))))) : h('div', { class: 'empty' }, 'No models yet.'),
