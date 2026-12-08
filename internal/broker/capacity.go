@@ -132,7 +132,7 @@ func (b *Broker) spawnedLocked() int {
 func (b *Broker) needsLocked(t config.Target) []lease.Request {
 	var out []lease.Request
 	for _, n := range b.cfg.Needs(t) {
-		out = append(out, lease.Request{Resource: n.Resource, Amount: n.Amount, Key: n.Key, Slots: n.Slots, Soft: n.Soft})
+		out = append(out, lease.Request{Resource: n.Resource, Amount: n.Amount, Key: n.Key, Slots: n.Slots, Soft: n.Soft, Share: n.Share})
 	}
 	return out
 }

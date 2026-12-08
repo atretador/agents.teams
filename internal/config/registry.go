@@ -37,7 +37,10 @@ type Provider struct {
 	Limit      int      `toml:"limit,omitzero" json:"limit,omitempty"`                  // requests at once across all its models; 0 = none
 	OneAtATime bool     `toml:"one_at_a_time,omitempty" json:"one_at_a_time,omitempty"` // serves one model at a time (model swapping); others wait until it is idle
 	BlockedBy  []string `toml:"blocked_by,omitempty" json:"blocked_by,omitempty"`       // resources whose exclusive lease pauses it, e.g. ["gpu"]
-	Note       string   `toml:"note,omitempty" json:"note,omitempty"`
+	// Uses is the hardware the provider's engine takes while any worker on any of its models is
+	// busy, e.g. {"gpu.vram" = 20}. It is held once however many of its models are in use.
+	Uses map[string]int `toml:"uses,omitempty" json:"uses,omitempty"`
+	Note string         `toml:"note,omitempty" json:"note,omitempty"`
 }
 
 type Model struct {
@@ -293,6 +296,7 @@ type Need struct {
 	Key      string // switched resources
 	Slots    int    // switched resources
 	Soft     bool   // a model's auto-lease: shared (over-subscribed) rather than refused
+	Share    string // leases with the same share hold the hardware once between them (a provider's models)
 }
 
 func ModelPool(key string) string       { return "model:" + key }
@@ -319,6 +323,14 @@ func (c *Config) Needs(t Target) []Need {
 	sort.Strings(keys)
 	for _, k := range keys {
 		out = append(out, Need{Resource: k, Amount: uses[k], Soft: true})
+	}
+	puses := make([]string, 0, len(t.Prov.Uses))
+	for k := range t.Prov.Uses {
+		puses = append(puses, k)
+	}
+	sort.Strings(puses)
+	for _, k := range puses {
+		out = append(out, Need{Resource: k, Amount: t.Prov.Uses[k], Soft: true, Share: "provider:" + t.Provider})
 	}
 	if t.Prov.OneAtATime {
 		slots := t.Def.Limit
@@ -383,6 +395,18 @@ func (c *Config) validateRegistry() error {
 		for _, r := range v.BlockedBy {
 			if _, ok := c.Resources[r]; !ok {
 				return fmt.Errorf("providers.%s: blocked_by unknown resource %q", p, r)
+			}
+		}
+		for res, amt := range v.Uses {
+			r, ok := c.Resources[res]
+			if !ok {
+				return fmt.Errorf("providers.%s: uses unknown resource %q", p, res)
+			}
+			if r.Kind != "counted" {
+				return fmt.Errorf("providers.%s: uses %q, which is not a counted resource", p, res)
+			}
+			if amt <= 0 || amt > r.Total-r.Reserved {
+				return fmt.Errorf("providers.%s: uses %d of %q, which has %d available", p, amt, res, r.Total-r.Reserved)
 			}
 		}
 	}

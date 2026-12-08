@@ -158,6 +158,9 @@ Agents use the same calls as MCP tools (`at_lease_acquire`, `at_lease_renew`,
 - **Local models are leased for you:** put `uses = { "ram" = 20, "gpu.vram" = 14 }`
   on a model and every busy worker on it holds that automatically; a model with
   no room is skipped for the role's next model, or the delegation is told `busy`.
+  Models that share one engine put it on the provider instead
+  (`[providers.anhanga] uses = { "gpu.vram" = 20 }`): it is held once while any
+  of its models is busy, however many are in use at the same time.
 - **Visible:** the dashboard shows every pool and holder, and each grant and
   release is posted to `#ops`.
 

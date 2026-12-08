@@ -122,6 +122,25 @@ func TestNeeds(t *testing.T) {
 	}
 }
 
+func TestProviderUsesShared(t *testing.T) {
+	c := registry()
+	p := c.Providers["unswarm"]
+	p.Uses = map[string]int{"ram": 10}
+	c.Providers["unswarm"] = p
+	for _, id := range []string{"unswarm:A@opencode", "unswarm:B@opencode"} {
+		tg, _ := c.TargetByID(id)
+		var got *Need
+		for _, n := range c.Needs(tg) {
+			if n.Resource == "ram" {
+				got = &n
+			}
+		}
+		if got == nil || got.Amount != 10 || got.Share != "provider:unswarm" || !got.Soft {
+			t.Fatalf("%s: provider need = %+v", id, got)
+		}
+	}
+}
+
 func TestRegistryValidation(t *testing.T) {
 	for _, tc := range []struct {
 		mod  func(*Config)

@@ -162,3 +162,37 @@ func TestReleaseForKeepsRequestedLeases(t *testing.T) {
 		t.Fatalf("worker exit released %d leases", n)
 	}
 }
+
+func TestShareHoldsOnce(t *testing.T) {
+	m := New(res())
+	m.resources["ram"] = config.Resource{Kind: "counted", Total: 30}
+	a, _, _ := m.Acquire(Request{Owner: "a", Resource: "ram", Amount: 20, Share: "provider:p"})
+	b, _, _ := m.Acquire(Request{Owner: "b", Resource: "ram", Amount: 20, Share: "provider:p"})
+	if a == nil || b == nil {
+		t.Fatalf("both models of one provider should fit: %v %v", a, b)
+	}
+	if rs, _ := m.Status(); usedOf(rs, "ram") != 20 {
+		t.Fatalf("shared hold counted twice: %d", usedOf(rs, "ram"))
+	}
+	// another owner's unshared request sees only 10 free
+	if c, _, _ := m.Acquire(Request{Owner: "c", Resource: "ram", Amount: 11}); c != nil {
+		t.Fatal("11 should not fit beside a 20 hold")
+	}
+	m.Release(a.ID) // the hardware stays held while b is busy
+	if rs, _ := m.Status(); usedOf(rs, "ram") != 20 {
+		t.Fatalf("hold dropped early: %d", usedOf(rs, "ram"))
+	}
+	m.Release(b.ID)
+	if rs, _ := m.Status(); usedOf(rs, "ram") != 0 {
+		t.Fatal("hold should end with its last member")
+	}
+}
+
+func usedOf(rs []model.Resource, name string) int {
+	for _, r := range rs {
+		if r.Name == name {
+			return r.Used
+		}
+	}
+	return -1
+}

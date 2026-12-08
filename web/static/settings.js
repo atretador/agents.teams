@@ -32,6 +32,8 @@ function normalize(c) {
     if (!p.limit) delete p.limit;
     if (!p.one_at_a_time) delete p.one_at_a_time;
     if (!p.blocked_by?.length) delete p.blocked_by;
+    if (p.uses) for (const [r, v] of Object.entries(p.uses)) if (!(v > 0)) delete p.uses[r];
+    if (!p.uses || !Object.keys(p.uses).length) delete p.uses;
   }
   return o;
 }
@@ -418,7 +420,10 @@ function providerCard(p, keys, cols) {
       lf('Limit', num(pv, 'limit', { style: { width: '64px' }, placeholder: '∞' }), 'requests at once, all models'),
       h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!pv.one_at_a_time, onchange: e => { pv.one_at_a_time = e.target.checked; bump(); } }), 'serves one model at a time'),
       lf('Paused by', h('input', { type: 'text', value: (pv.blocked_by || []).join(', '), placeholder: 'none', style: { width: '90px' },
-        oninput: e => { pv.blocked_by = e.target.value.split(',').map(x => x.trim()).filter(Boolean); bump(); } }), 'exclusive leases, e.g. gpu')),
+        oninput: e => { pv.blocked_by = e.target.value.split(',').map(x => x.trim()).filter(Boolean); bump(); } }), 'exclusive leases, e.g. gpu'),
+      lf('Hardware', h('input', { type: 'text', value: Object.entries(pv.uses || {}).map(([r, v]) => r + '=' + v).join(', '), placeholder: 'none', style: { width: '170px' },
+        oninput: e => { pv.uses = Object.fromEntries(e.target.value.split(',').map(x => x.split('=').map(y => y.trim())).filter(([r, v]) => r && +v > 0).map(([r, v]) => [r, +v])); bump(); } }),
+        'held once while any of its models is busy, e.g. gpu.vram=20')),
     keys.length ? h('div', { class: 'tablewrap' }, h('table', { class: 'rules' },
       h('thead', null, h('tr', null, ['model', 'type', 'limit', ...cols.map(x => x + ' (name it uses)'), 'auto-lease', 'broker', 'now', 'roles', ''].map(x => h('th', null, x)))),
       h('tbody', null, keys.map(k => modelRow(k, draft.models[k], cols, pv.type))))) : h('div', { class: 'empty' }, 'No models yet.'),

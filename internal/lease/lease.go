@@ -60,6 +60,10 @@ type Request struct {
 	// Slots of them hold it; a different Key waits until the resource is idle.
 	Key   string
 	Slots int
+	// Share groups leases on one resource that use the same hardware (workers on different
+	// models of one provider): the group holds the largest amount among them, not the sum,
+	// and keeps it until its last member is released.
+	Share string
 	// Task and Worker are notes carried on the lease: what it was taken for, and which subagent
 	// is using it. A lease with a Worker ends when that worker does.
 	Task, Worker string
@@ -94,12 +98,23 @@ func (m *Manager) PendingFor(resource, owner string) *model.PendingLease {
 func (m *Manager) usedLocked(name string) (used int, exclusiveHeld bool, holders []model.Lease) {
 	for _, l := range m.leases {
 		if l.Resource == name {
-			used += l.Amount
+			if l.Share == "" {
+				used += l.Amount
+			}
 			if l.Exclusive {
 				exclusiveHeld = true
 			}
 			holders = append(holders, *l)
 		}
+	}
+	groups := map[string]int{}
+	for _, l := range holders {
+		if l.Share != "" {
+			groups[l.Share] = max(groups[l.Share], l.Amount)
+		}
+	}
+	for _, a := range groups {
+		used += a
 	}
 	sort.Slice(holders, func(i, j int) bool { return holders[i].AcquiredAt.Before(holders[j].AcquiredAt) })
 	return
@@ -123,6 +138,14 @@ func (m *Manager) tryLocked(r Request, since time.Time) (int, error) {
 	used, excl, holders := m.usedLocked(r.Resource)
 	if excl {
 		return 0, nil
+	}
+	if r.Share != "" && res.Kind == "counted" && !r.Exclusive {
+		// the hardware is already held for this group: another member costs nothing extra
+		for _, h := range holders {
+			if h.Share == r.Share && h.Amount >= max(r.Amount, 1) {
+				return max(r.Amount, 1), nil
+			}
+		}
 	}
 	if r.Soft && res.Kind == "counted" {
 		return max(r.Amount, 1), nil
@@ -221,7 +244,7 @@ func (m *Manager) Acquire(r Request) (*model.Lease, []model.Lease, error) {
 			l := &model.Lease{ID: fmt.Sprintf("l-%d", m.next), Resource: r.Resource, Amount: amt,
 				Exclusive: r.Exclusive || m.resources[r.Resource].Kind == "exclusive", Owner: r.Owner, Reason: r.Reason,
 				Task: r.Task, Worker: r.Worker,
-				Key: r.Key, Slots: r.Slots, AcquiredAt: now, ExpiresAt: now.Add(r.TTL)}
+				Key: r.Key, Slots: r.Slots, Share: r.Share, AcquiredAt: now, ExpiresAt: now.Add(r.TTL)}
 			m.leases[l.ID] = l
 			return l, nil, nil
 		}

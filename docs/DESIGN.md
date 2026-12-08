@@ -339,7 +339,10 @@ class = { claude = 2 }           # optional extra cap on busy workers per class
 - **Raw refs.** A role entry `"pi:local/x"` (the old string form) still works,
   with no limits.
 - **Advanced:** `uses = { "gpu.vram" = 14 }` on a model holds counted resources
-  per request (TOML only).
+  per request (TOML only). On a provider, `uses` is the engine's hardware: held
+  once while any worker on any of its models is busy (leases carry a `share`
+  and a group counts its largest member, not the sum). Use model `uses` for
+  what each model adds on its own.
 
 ## 8b. Retention
 

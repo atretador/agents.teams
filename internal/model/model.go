@@ -118,6 +118,7 @@ type Lease struct {
 	Worker     string    `json:"worker,omitempty"` // the subagent doing that work, as a note; the lease ends with it
 	Task       string    `json:"task,omitempty"`   // the task the lease was taken for
 	Reason     string    `json:"reason"`
+	Share      string    `json:"share,omitempty"` // leases with the same share on a resource hold one amount between them (the largest)
 	Key        string    `json:"key,omitempty"`   // switched resources: the model this lease uses
 	Slots      int       `json:"slots,omitempty"` // switched resources: how many leases that model allows at once
 	AcquiredAt time.Time `json:"acquired_at"`
