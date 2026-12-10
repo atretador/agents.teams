@@ -90,7 +90,7 @@ var tools = []tool{
 		InputSchema: obj(map[string]any{})},
 	{Name: "at_abort", method: "abort", Description: "agents.teams: stop the current turn of a worker you started.",
 		InputSchema: obj(map[string]any{"id": str("Agent id")}, "id")},
-	{Name: "at_close", method: "close", Description: "agents.teams: shut down a worker you started (its task closes).",
+	{Name: "at_close", method: "close", Description: "agents.teams: shut down a worker you started (its task closes). If the worker is already gone, closes its still-open task instead.",
 		InputSchema: obj(map[string]any{"id": str("Agent id")}, "id")},
 	{Name: "at_transcript", method: "transcript", Description: "agents.teams: recent activity of an agent (text, tool calls, messages).",
 		InputSchema: obj(map[string]any{"id": str("Agent id"), "last_n": num("How many events, default 50")}, "id")},

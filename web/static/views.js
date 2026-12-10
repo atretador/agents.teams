@@ -23,7 +23,8 @@ function card(t) {
     h('div', { class: 't' }, t.title || '(untitled)'),
     t.state === 'done' && t.result && h('div', { class: 'res' }, t.result),
     h('div', { class: 'foot' },
-      a ? h('span', { class: 'who', title: `${a.id} is ${a.state}` }, harnessMark(a.harness), h('span', { class: 'mono' }, a.model ? a.model.split('/').pop() : a.id), h('span', { class: 'dot ' + a.state }))
+      a && a.state !== 'exited' ? h('span', { class: 'who', title: `${a.id} is ${a.state}` }, harnessMark(a.harness), h('span', { class: 'mono' }, a.model ? a.model.split('/').pop() : a.id), h('span', { class: 'dot ' + a.state }))
+        : t.agent_id ? h('span', { class: 'unassigned', title: `${t.agent_id} is gone` }, `${t.agent_id} (gone)`)
         : h('span', { class: 'unassigned' }, 'No agent yet'),
       h('span', { class: 'stats' }, a ? tok(usageTokens(a)) + ' tok · ' : '', elapsed(t))));
 }

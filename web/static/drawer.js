@@ -61,8 +61,8 @@ function build() {
   ui.send = h('button', { class: 'primary', onclick: sendMsg }, 'Send message');
   ui.comment = h('input', { type: 'text', placeholder: 'Post to the thread...' });
   ui.comment.addEventListener('keydown', e => { if (e.key === 'Enter') postComment(); });
-  ui.abort = h('button', { class: 'danger', onclick: () => agentAct('abort', 'Abort the current turn?') }, 'Abort');
-  ui.close = h('button', { class: 'danger', onclick: () => agentAct('close', 'Terminate this worker and close the card?') }, 'Close');
+  ui.abort = h('button', { class: 'danger', onclick: () => agentAct('abort') }, 'Abort');
+  ui.close = h('button', { class: 'danger', onclick: () => agentAct('close') }, 'Close');
   ui.follow = true;
   ui.transcript.addEventListener('scroll', () => {
     const t = ui.transcript; ui.follow = t.scrollHeight - t.scrollTop - t.clientHeight < 30; });
@@ -90,7 +90,8 @@ function renderFields() {
   const rows = [
     ['State', h('span', null, t.state, t.outcome ? ` / ${t.outcome}` : '')],
     ['Role', t.role && h('span', { class: 'tag accent' }, t.role)],
-    ['Agent', a && h('span', { class: 'row', style: { gap: '7px', display: 'inline-flex' } }, harnessMark(a.harness), h('span', { class: 'dot ' + a.state }), h('span', { class: 'mono' }, `${a.id} (${a.harness}${a.model ? ' ' + a.model : ''}) ${a.state}`))],
+    ['Agent', a ? h('span', { class: 'row', style: { gap: '7px', display: 'inline-flex' } }, harnessMark(a.harness), h('span', { class: 'dot ' + a.state }), h('span', { class: 'mono' }, `${a.id} (${a.harness}${a.model ? ' ' + a.model : ''}) ${a.state}`))
+      : t.agent_id && h('span', { class: 'mono dim' }, `${t.agent_id} (gone)`)],
     ['Tokens', a && `${tok(a.usage?.input_tokens)} in / ${tok(a.usage?.output_tokens)} out` + (a.usage?.cost_usd ? ` ($${a.usage.cost_usd.toFixed(2)})` : '') + ` - ${a.turns || 0} turns`],
     ['Created', t.created_at && `${ago(t.created_at)} by ${t.created_by || '?'} - elapsed ${elapsed(t)}`],
     ['Project', t.project_dir && h('span', { class: 'mono' }, t.project_dir)],
@@ -132,10 +133,17 @@ function renderThread() {
   clear(l, cur.thread.length ? cur.thread.map(postLine) : h('div', { class: 'dim', style: { padding: '8px' } }, 'No posts on this card yet.'));
   if (bottom) l.scrollTop = l.scrollHeight;
 }
+const liveAgent = () => { const a = agentById(cur.task.agent_id); return a && a.state !== 'exited' ? a : null; };
 function renderActions() {
-  const has = !!cur.task.agent_id;
-  for (const el of [cur.ui.send, cur.ui.abort, cur.ui.close]) el.disabled = !has;
-  cur.ui.msg.placeholder = has ? `Message to ${cur.task.agent_id}...` : 'No agent assigned to this card yet';
+  const live = !!liveAgent();
+  cur.ui.send.disabled = !live;
+  cur.ui.abort.disabled = !live;
+  // Close stays available on an open card even when its agent is gone: it then just
+  // closes the card, so an interrupted worker cannot strand it in Working forever.
+  cur.ui.close.disabled = cur.task.state === 'done';
+  cur.ui.close.textContent = live ? 'Close' : 'Close card';
+  cur.ui.msg.placeholder = live ? `Message to ${cur.task.agent_id}...`
+    : cur.task.agent_id ? `No live agent (${cur.task.agent_id} is gone)` : 'No agent assigned to this card yet';
 }
 
 function renderTranscript(reset) {
@@ -158,7 +166,7 @@ function tline(e) {
 
 // ---- actions ------------------------------------------------------------
 async function sendMsg() {
-  const text = cur.ui.msg.value.trim(); if (!text || !cur.task.agent_id) return;
+  const text = cur.ui.msg.value.trim(); if (!text || !liveAgent()) return;
   const r = await act('send', { to: cur.task.agent_id, text, mode: cur.ui.mode.value, task_id: cur.id });
   if (r) { cur.ui.msg.value = ''; toast(r.delivered === false ? 'Queued (not yet delivered)' : 'Sent'); }
 }
@@ -167,8 +175,17 @@ async function postComment() {
   cur.ui.comment.value = '';
   if (await act('task.comment', { id: cur.id, text })) refetch();
 }
-async function agentAct(method, q) {
-  if (!confirm(q)) return;
-  await act(method, { id: cur.task.agent_id }, method === 'abort' ? 'Aborted' : 'Closed');
+async function agentAct(method) {
+  const live = liveAgent();
+  if (method === 'close' && !live) {
+    if (!confirm('Close this card? Its agent is gone, so there is no worker to terminate.')) return;
+    // Broker close on the dead agent closes its open card; if the broker has forgotten
+    // the agent entirely, close the card directly.
+    try { await rpc('close', { id: cur.task.agent_id }); toast('Closed'); }
+    catch { await act('task.update', { id: cur.id, state: 'done', outcome: 'closed' }, 'Closed'); }
+  } else {
+    if (!confirm(method === 'abort' ? 'Abort the current turn?' : 'Terminate this worker and close the card?')) return;
+    await act(method, { id: cur.task.agent_id }, method === 'abort' ? 'Aborted' : 'Closed');
+  }
   await Promise.all([load.agents(), load.tasks()]); changed(); refetch();
 }

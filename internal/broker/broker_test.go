@@ -762,6 +762,94 @@ func TestTimeBudgetAsksForStatusThenRequesterExtends(t *testing.T) {
 	}
 }
 
+// Regression (t-59): an idle spawned worker reused for a new task kept its old TaskID,
+// so closing it closed the old done card, killed the new task's turn, and orphaned the
+// new card in "working" with no live agent and no way to close it from the dashboard.
+func TestReusedSpawnedWorkerAndClosingOrphanedCard(t *testing.T) {
+	b, ads := newTestBroker(t)
+	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj"})
+	r1, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "first job"})
+	waitFor(t, "first done", func() bool { st, _ := taskState(b, r1.TaskID); return st == model.TaskDone })
+	b.mu.Lock()
+	workerID := b.tasks[r1.TaskID].AgentID
+	b.mu.Unlock()
+	if workerID == "" {
+		t.Fatal("first task has no worker")
+	}
+	// hand the same idle worker a second task, as `delegate --to` does
+	r2, err := b.Delegate(me, DelegateParams{To: workerID, Task: "second job"})
+	if err != nil || r2.State != "running" {
+		t.Fatalf("delegate to worker = %+v %v", r2, err)
+	}
+	b.mu.Lock()
+	if got := b.agents[workerID].TaskID; got != r2.TaskID {
+		t.Fatalf("reused worker TaskID = %q, want %q (its events would attribute to the old task)", got, r2.TaskID)
+	}
+	res1 := b.tasks[r1.TaskID].Result
+	b.mu.Unlock()
+	waitFor(t, "second done", func() bool { st, _ := taskState(b, r2.TaskID); return st == model.TaskDone })
+	if st, out := taskState(b, r1.TaskID); st != model.TaskDone || out != "completed" {
+		t.Fatalf("first task disturbed by reuse: %s/%s", st, out)
+	}
+	b.mu.Lock()
+	if b.tasks[r1.TaskID].Result != res1 {
+		t.Fatal("first task result overwritten by the second task's turns")
+	}
+	b.mu.Unlock()
+
+	// a worker that dies mid-task fails the task it is actually on (by AgentID),
+	// even if its TaskID still points at its previous, completed task
+	b.mu.Lock()
+	a := &agentRT{Agent: model.Agent{ID: "pi-stale", Kind: "spawned", Harness: "pi", State: "working", TaskID: r1.TaskID}}
+	b.tasks["t-stale"] = &model.Task{ID: "t-stale", State: model.TaskWorking, CreatedBy: me, AgentID: "pi-stale"}
+	b.agents["pi-stale"] = a
+	b.agentGoneLocked(a, "closed")
+	b.mu.Unlock()
+	if st, out := taskState(b, "t-stale"); st != model.TaskDone || out != "failed" {
+		t.Fatalf("orphaned task = %s/%s, want done/failed", st, out)
+	}
+	if st, out := taskState(b, r1.TaskID); st != model.TaskDone || out != "completed" {
+		t.Fatalf("previous task rewritten by worker exit: %s/%s", st, out)
+	}
+
+	// closing a card whose agent is already gone closes the card instead of erroring
+	b.mu.Lock()
+	b.tasks["t-gone"] = &model.Task{ID: "t-gone", State: model.TaskWorking, CreatedBy: me, AgentID: "pi-gone"}
+	b.mu.Unlock()
+	if err := b.CloseAgent("user", "pi-gone"); err != nil {
+		t.Fatalf("close gone agent with open card: %v", err)
+	}
+	if st, out := taskState(b, "t-gone"); st != model.TaskDone || out != "closed" {
+		t.Fatalf("gone-agent card = %s/%s, want done/closed", st, out)
+	}
+	if err := b.CloseAgent("user", "pi-nope"); err == nil {
+		t.Fatal("closing an unknown agent with no open card should still fail")
+	}
+
+	// a live worker stays busy on a harness question; closing it closes only its
+	// current card, not the completed ones it ran before
+	ads["pi"].ask = true
+	r3, _ := b.Delegate(me, DelegateParams{Role: "explorer", Task: "third job"})
+	if r3.State != "running" {
+		t.Fatalf("third delegate = %+v", r3)
+	}
+	waitFor(t, "third needs user", func() bool { st, _ := taskState(b, r3.TaskID); return st == model.TaskNeedsUser })
+	b.mu.Lock()
+	worker3 := b.tasks[r3.TaskID].AgentID
+	b.mu.Unlock()
+	if err := b.CloseAgent("user", worker3); err != nil {
+		t.Fatalf("close live worker: %v", err)
+	}
+	if st, out := taskState(b, r3.TaskID); st != model.TaskDone || out != "closed" {
+		t.Fatalf("third task = %s/%s, want done/closed", st, out)
+	}
+	for id, want := range map[string]string{r1.TaskID: "completed", r2.TaskID: "completed"} {
+		if st, out := taskState(b, id); st != model.TaskDone || out != want {
+			t.Fatalf("%s disturbed by close: %s/%s", id, st, out)
+		}
+	}
+}
+
 func TestResumeFollowUpAndRestart(t *testing.T) {
 	b, ads := newTestBroker(t)
 	me, _ := b.Register(RegisterParams{Harness: "claude", Cwd: "/proj", Pid: 0})

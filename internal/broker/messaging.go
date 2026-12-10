@@ -87,7 +87,7 @@ func (b *Broker) Send(callerID string, p SendParams) (SendResult, error) {
 	delivered := false
 	if target != nil && target.Kind == "spawned" {
 		delivered = b.pushToAgentLocked(target.ID, fmt.Sprintf("[message from %s] %s", from, p.Text), mode)
-		if t := b.tasks[target.TaskID]; delivered && t != nil && t.State == model.TaskDone && t.Outcome == "completed" {
+		if t := b.tasks[target.TaskID]; delivered && t != nil && t.AgentID == target.ID && t.State == model.TaskDone && t.Outcome == "completed" {
 			t.State, t.Outcome = model.TaskWorking, ""
 			b.saveTask(t)
 		}
@@ -403,19 +403,47 @@ func (b *Broker) Abort(callerID, id string) error {
 	return w.Abort(b.ctx)
 }
 
+// CloseAgent terminates a spawned worker and closes its open card. If the worker is
+// already gone (interrupted, exited, or forgotten across a broker restart) there is
+// nothing to terminate, but its still-open card must not be stuck: close that instead.
 func (b *Broker) CloseAgent(callerID, id string) error {
-	w, err := b.workerOf(callerID, id)
-	if err != nil {
-		return err
-	}
 	b.mu.Lock()
-	if a := b.agents[id]; a != nil {
-		if t := b.tasks[a.TaskID]; t != nil && t.State != model.TaskDone {
-			b.finishTaskLocked(t, "closed", "closed by "+firstNonEmpty(callerID, "user"))
+	a := b.agents[id]
+	var mine []*model.Task
+	for _, t := range b.tasks {
+		if t.State != model.TaskDone && (t.AgentID == id || (a != nil && t.ID == a.TaskID)) {
+			mine = append(mine, t)
 		}
 	}
+	if callerID != "" && callerID != "user" {
+		ok := a != nil && a.Parent == callerID
+		for _, t := range mine {
+			ok = ok || t.CreatedBy == callerID
+		}
+		if !ok {
+			b.mu.Unlock()
+			return errf("denied", "only the user or the agent that started it can close %s", id)
+		}
+	}
+	var w adapter.Worker
+	if a != nil && a.State != "exited" && a.Kind == "spawned" {
+		w = a.worker
+	}
+	if w == nil && len(mine) == 0 {
+		b.mu.Unlock()
+		if a == nil || a.State == "exited" {
+			return errf("not_found", "no live agent %q", id)
+		}
+		return errf("bad_request", "%s is not a spawned worker", id)
+	}
+	for _, t := range mine {
+		b.finishTaskLocked(t, "closed", "closed by "+firstNonEmpty(callerID, "user"))
+	}
 	b.mu.Unlock()
-	return w.Close()
+	if w != nil {
+		return w.Close()
+	}
+	return nil
 }
 
 func (b *Broker) Agents(all bool) []model.Agent {

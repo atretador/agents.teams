@@ -258,9 +258,11 @@ func (b *Broker) assignExistingLocked(t *model.Task, target *agentRT) {
 	b.saveTask(t)
 	text := b.taskPrompt(t) + "\n\nWhen finished, call at_task_update with id=\"" + t.ID + "\", state=\"done\" and result=<your report>."
 	if target.Kind == "spawned" {
-		if target.TaskID == "" {
-			target.TaskID = t.ID
-		}
+		// An idle spawned worker keeps its previous TaskID after finishing a task; without
+		// resetting it here the reused worker's events, exit cleanup and close all keep
+		// attributing to the old (already done) task, orphaning this one.
+		target.TaskID = t.ID
+		b.saveAgent(target)
 		b.pushToAgentLocked(target.ID, text, adapter.ModeFollowUp)
 	}
 	b.emit("message", t.CreatedBy, t.ID, target.ID, map[string]any{"from": t.CreatedBy, "text": text, "kind": "task.assigned"})

@@ -142,12 +142,21 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 			b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
 		}
 	}
-	if t := b.tasks[a.TaskID]; t != nil && t.State != model.TaskDone && t.State != model.TaskBacklog && !b.closing {
-		b.finishTaskLocked(t, "failed", "worker exited: "+note)
-	}
-	// tasks assigned to an attached session go back to the backlog
+	// Every open task this agent was on ends with it: a spawned worker's task fails, an
+	// attached session's go back to the backlog. Keyed on AgentID as well as TaskID so a
+	// stale TaskID (worker reused for a new task) cannot orphan the current one.
+	var orphaned []*model.Task
+	seen := map[string]bool{}
 	for _, t := range b.tasks {
-		if t.AgentID == a.ID && t.State != model.TaskDone && a.Kind == "attached" {
+		if seen[t.ID] || (t.AgentID != a.ID && t.ID != a.TaskID) {
+			continue
+		}
+		seen[t.ID] = true
+		switch {
+		case a.Kind == "spawned" && !b.closing && t.State != model.TaskDone && t.State != model.TaskBacklog:
+			b.finishTaskLocked(t, "failed", "worker exited: "+note)
+			orphaned = append(orphaned, t)
+		case a.Kind == "attached" && t.AgentID == a.ID && t.State != model.TaskDone:
 			t.State, t.AgentID, t.Note = model.TaskBacklog, "", "assignee "+a.ID+" left"
 			b.saveTask(t)
 		}
@@ -155,7 +164,12 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 	b.saveAgent(a)
 	b.emit("agent.exited", a.ID, a.TaskID, "", map[string]any{"note": note})
 	if a.Kind == "spawned" && !b.closing {
-		b.cleanupWorktreeLocked(b.tasks[a.TaskID])
+		if len(orphaned) == 0 && a.TaskID != "" {
+			orphaned = []*model.Task{b.tasks[a.TaskID]}
+		}
+		for _, t := range orphaned {
+			b.cleanupWorktreeLocked(t)
+		}
 	}
 	go b.schedule()
 }

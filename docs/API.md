@@ -33,7 +33,7 @@ HTTP 401 for bad token). Error codes: `bad_request`, `not_found`, `denied`, `con
 | `activity` | `{state: "working"\|"idle", model?}` | `{}` — an attached session reports when it runs a turn (and model switches), so its model's capacity counts it (`models.*.attached`). The pi extension sends it; Claude Code and opencode sessions don't. |
 | `agents.list` | `{all?: bool}` | `{agents: [Agent]}` (live only unless `all`) |
 | `abort` | `{id}` | `{}` — abort a spawned worker's current turn |
-| `close` | `{id}` | `{}` — terminate a spawned worker; its card goes to `done` with outcome `closed` if open |
+| `close` | `{id}` | `{}` — terminate a spawned worker; its card goes to `done` with outcome `closed` if open. If the worker is already gone (interrupted/exited), its still-open card is closed instead of erroring |
 | `transcript` | `{id, last_n?: 50}` | `{events: [Event]}` — `agent.*` events of that agent |
 
 ### Guidance & status
