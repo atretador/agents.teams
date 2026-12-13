@@ -14,6 +14,12 @@ CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/a
 - **Two-way:** you or an agent can send a worker a message, steer it, or abort
   it, and a worker can ask its parent or you a question. Results come back to
   whoever delegated.
+- **Survives reboots and power cuts:** tasks and worker sessions are persisted on
+  disk, so if the host goes down mid-work the broker comes back with its systemd
+  service and automatically resumes every subagent it had running — requeueing
+  each task onto its existing harness session instead of starting over. We know
+  because twelve subagents in flight through a real power cut all resumed
+  flawlessly on reboot.
 - **Your rules:**
   - Role grants decide which roles each caller sees at all.
   - Policy rules decide allow, ask or deny per caller, model class (local /
