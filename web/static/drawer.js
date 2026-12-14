@@ -2,8 +2,13 @@ import { h, clear, state, subscribe, onEvent, rpc, act, load, changed, agentById
 import { taskDot, elapsed, postLine } from './views.js';
 
 const $d = document.getElementById('drawer');
-let cur = null; // {id, task, thread, events, seen:Set, ui}
+let cur = null; // {id, task, thread, events, seen:Set, ui, tab}
 let backdrop = null;
+
+// Drawer sections as tabs; approvals/questions stay above the tabs (they need
+// an answer wherever the user is). The last tab used is kept across cards.
+const TABS = [['status', 'Status'], ['prompt', 'Prompt'], ['thread', 'Thread'], ['live', 'Live log']];
+let lastTab = 'status';
 
 export const drawerTaskId = () => cur?.id;
 
@@ -48,13 +53,15 @@ onEvent(e => {
 });
 subscribe(() => { if (!cur) return;
   const t = state.tasks.find(t => t.id === cur.id); if (t) cur.task = { ...cur.task, ...t };
-  renderHead(); renderFields(); renderApproval(); });
+  renderHead(); renderFields(); renderApproval(); renderTabs(); });
 
 // ---- skeleton -----------------------------------------------------------
 function build() {
+  cur.tab = lastTab;
   const ui = cur.ui = {
-    head: h('div', { class: 'dh' }), appr: h('div'), q: h('div'), fields: h('div'), actions: h('div'),
-    thread: h('div', { class: 'posts', style: { height: 'auto', minHeight: '50px', maxHeight: '220px' } }), transcript: h('div', { class: 'transcript' }),
+    head: h('div', { class: 'dh' }), appr: h('div'), q: h('div'), fields: h('div'), body: h('div'),
+    thread: h('div', { class: 'posts' }), transcript: h('div', { class: 'transcript' }),
+    panes: {}, tabBtns: {}, badges: {},
   };
   ui.msg = h('textarea', { rows: 2, placeholder: 'Message to the assigned agent...' });
   ui.mode = h('select', null, ['prompt', 'steer', 'follow_up'].map(m => h('option', { value: m }, m)));
@@ -64,20 +71,65 @@ function build() {
   ui.abort = h('button', { class: 'danger', onclick: () => agentAct('abort') }, 'Abort');
   ui.close = h('button', { class: 'danger', onclick: () => agentAct('close') }, 'Close');
   ui.follow = true;
+  ui.unseenLive = 0;
   ui.transcript.addEventListener('scroll', () => {
     const t = ui.transcript; ui.follow = t.scrollHeight - t.scrollTop - t.clientHeight < 30; });
+
+  const pane = id => h('div', { class: 'dtpane', role: 'tabpanel', hidden: id !== cur.tab });
+  ui.panes = { status: pane('status'), prompt: pane('prompt'), thread: pane('thread'), live: pane('live') };
+  ui.panes.status.append(
+    h('div', { class: 'drawer-actions' }, ui.abort, ui.close, h('span', { class: 'sp', style: { flex: 1 } })),
+    ui.fields);
+  ui.panes.prompt.append(ui.body,
+    h('h2', null, 'Message agent'),
+    h('div', { class: 'row', style: { alignItems: 'stretch' } }, h('div', { style: { flex: 1, minWidth: '200px' } }, ui.msg),
+      h('div', { class: 'row', style: { flexDirection: 'column', alignItems: 'stretch' } }, ui.mode, ui.send)));
+  ui.panes.thread.append(ui.thread,
+    h('div', { class: 'postbox' }, ui.comment, h('button', { onclick: postComment }, 'Post')));
+  ui.panes.live.append(ui.transcript);
+
+  const tabBtns = TABS.map(([id, label]) => {
+    ui.badges[id] = h('span', { class: 'badge', hidden: true });
+    const btn = h('button', { class: 'dtab', role: 'tab', 'aria-selected': id === cur.tab ? 'true' : 'false', onclick: () => setTab(id) },
+      label, ui.badges[id]);
+    if (id === 'live') btn.prepend(ui.liveDot = h('span', { class: 'dot working', hidden: true }));
+    ui.tabBtns[id] = btn;
+    return btn;
+  });
+
   $d.replaceChildren(ui.head,
-    h('div', { class: 'db' }, ui.appr, ui.q, ui.fields,
-      h('div', { class: 'drawer-actions' }, ui.abort, ui.close, h('span', { class: 'sp', style: { flex: 1 } })),
-      h('h2', null, 'Message agent'),
-      h('div', { class: 'row', style: { alignItems: 'stretch' } }, h('div', { style: { flex: 1, minWidth: '200px' } }, ui.msg),
-        h('div', { class: 'row', style: { flexDirection: 'column', alignItems: 'stretch' } }, ui.mode, ui.send)),
-      h('h2', null, 'Thread'), ui.thread,
-      h('div', { class: 'postbox' }, ui.comment, h('button', { onclick: postComment }, 'Post')),
-      h('h2', null, 'Live transcript'), ui.transcript));
+    h('div', { class: 'db' },
+      h('div', { class: 'dalerts' }, ui.appr, ui.q),
+      h('div', { class: 'dtabs', role: 'tablist', 'aria-label': 'Task details' }, tabBtns),
+      ui.panes.status, ui.panes.prompt, ui.panes.thread, ui.panes.live));
+  setTab(cur.tab);
   renderAll();
 }
-function renderAll() { renderHead(); renderFields(); renderApproval(); renderQuestions(); renderThread(); renderActions(); }
+
+function setTab(id) {
+  if (!cur?.ui) return;
+  cur.tab = id; lastTab = id;
+  for (const [tid] of TABS) {
+    cur.ui.panes[tid].hidden = tid !== id;
+    cur.ui.tabBtns[tid].classList.toggle('on', tid === id);
+    cur.ui.tabBtns[tid].setAttribute('aria-selected', tid === id ? 'true' : 'false');
+  }
+  if (id === 'live') {
+    cur.ui.unseenLive = 0;
+    if (cur.ui.follow) cur.ui.transcript.scrollTop = cur.ui.transcript.scrollHeight;
+  }
+  if (id === 'thread') cur.ui.thread.scrollTop = cur.ui.thread.scrollHeight;
+  renderTabs();
+}
+function renderTabs() {
+  if (!cur?.ui?.badges) return;
+  const n = cur.thread.length;
+  cur.ui.badges.thread.hidden = !n; cur.ui.badges.thread.textContent = n;
+  const u = cur.ui.unseenLive || 0;
+  cur.ui.badges.live.hidden = !u; cur.ui.badges.live.textContent = u;
+  cur.ui.liveDot.hidden = !!u || !liveAgent();
+}
+function renderAll() { renderHead(); renderFields(); renderApproval(); renderQuestions(); renderThread(); renderActions(); renderTabs(); }
 
 function renderHead() {
   const t = cur.task;
@@ -99,8 +151,10 @@ function renderFields() {
     ['Chain', t.chain?.length && h('span', { class: 'mono' }, t.chain.join(' → '))],
     ['Budget', t.budget && Object.entries(t.budget).filter(([, v]) => v).map(([k, v]) => `${k.replace('max_', '')}: ${v}`).join(', ')],
   ].filter(r => r[1]);
+  clear(cur.ui.body,
+    t.body ? h('div', { class: 'panel', style: { whiteSpace: 'pre-wrap' } }, t.body)
+      : h('div', { class: 'dim', style: { padding: '8px' } }, 'No prompt text on this card.'));
   clear(cur.ui.fields,
-    t.body && h('div', { class: 'panel', style: { whiteSpace: 'pre-wrap' } }, t.body),
     h('dl', { class: 'kv' }, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])),
     t.result && h('div', null, h('h2', null, 'Result'), h('div', { class: 'result' + (/fail|error/i.test(t.outcome || '') ? ' failed' : '') }, t.result)));
 }
@@ -132,6 +186,7 @@ function renderThread() {
   const l = cur.ui.thread, bottom = l.scrollHeight - l.scrollTop - l.clientHeight < 40;
   clear(l, cur.thread.length ? cur.thread.map(postLine) : h('div', { class: 'dim', style: { padding: '8px' } }, 'No posts on this card yet.'));
   if (bottom) l.scrollTop = l.scrollHeight;
+  renderTabs();
 }
 const liveAgent = () => { const a = agentById(cur.task.agent_id); return a && a.state !== 'exited' ? a : null; };
 function renderActions() {
@@ -148,12 +203,16 @@ function renderActions() {
 
 function renderTranscript(reset) {
   const ui = cur.ui, evs = cur.events.filter(e => e.type === 'agent.text' || e.type === 'agent.tool');
-  if (reset || ui.shown > evs.length) { ui.transcript.replaceChildren(); ui.shown = 0; }
-  if (!evs.length && !ui.shown) { clear(ui.transcript, h('div', { class: 'dim' }, 'No agent output yet. Text and tool calls stream in here live.')); ui.shown = 0; ui.empty = true; return; }
+  const fresh = reset || ui.shown > evs.length;
+  if (fresh) { ui.transcript.replaceChildren(); ui.shown = 0; ui.unseenLive = 0; }
+  if (!evs.length && !ui.shown) { clear(ui.transcript, h('div', { class: 'dim' }, 'No agent output yet. Text and tool calls stream in here live.')); ui.shown = 0; ui.empty = true; renderTabs(); return; }
   if (ui.empty) { ui.transcript.replaceChildren(); ui.empty = false; }
-  for (const e of evs.slice(ui.shown)) ui.transcript.append(tline(e));
+  const added = evs.slice(ui.shown);
+  for (const e of added) ui.transcript.append(tline(e));
   ui.shown = evs.length;
+  if (!fresh && cur.tab !== 'live') ui.unseenLive = (ui.unseenLive || 0) + added.length; // history on first load is not "unseen"
   if (ui.follow) ui.transcript.scrollTop = ui.transcript.scrollHeight;
+  renderTabs();
 }
 function tline(e) {
   const d = e.data || {};

@@ -206,7 +206,25 @@ td.c, th.c { text-align: center; }
 #drawer .dh { padding: 18px 22px 14px; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: flex-start; }
 #drawer .dh h1 { font-size: 17px; font-weight: 650; letter-spacing: -.01em; margin: 0; flex: 1; overflow-wrap: anywhere; line-height: 1.35; }
 #drawer .dh h1 .mono { font-weight: 400; margin-left: 6px; }
-#drawer .db { overflow: auto; padding: 20px 22px 28px; flex: 1; }
+#drawer .db { display: flex; flex-direction: column; overflow: hidden; flex: 1; min-height: 0; }
+/* approvals + questions: pinned above the tabs so they are never missed */
+#drawer .dalerts { padding: 0 22px; flex: none; }
+#drawer .dalerts > div:empty { display: none; }
+#drawer .dalerts > div:not(:empty) { margin-top: 16px; }
+/* tab bar */
+#drawer .dtabs { display: flex; gap: 2px; padding: 14px 22px 0; border-bottom: 1px solid var(--line); flex: none; overflow-x: auto; }
+#drawer .dtab { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; height: 34px; padding: 0 12px; color: var(--dim); font-weight: 550; gap: 7px; }
+#drawer .dtab:hover:not(:disabled) { background: none; border-color: transparent; border-bottom-color: var(--line2); color: var(--text); }
+#drawer .dtab.on { color: var(--text); border-bottom-color: var(--accent); }
+#drawer .dtab .badge { height: 17px; line-height: 17px; padding: 0 6px; font-size: 11px; min-width: 17px; }
+#drawer .dtab .dot { width: 7px; height: 7px; }
+/* tab panes scroll individually; thread posts + live log fill the pane */
+#drawer .dtpane { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px 26px; display: flex; flex-direction: column; }
+#drawer .dtpane .drawer-actions { margin: 0 0 4px; }
+#drawer .dtpane > h2 { margin-top: 18px; }
+#drawer .dtpane .kv { margin-top: 8px; }
+#drawer .dtpane > .posts { flex: 1; min-height: 48px; height: auto; }
+#drawer .dtpane > .transcript { flex: 1; min-height: 120px; height: auto; resize: none; }
 .kv { display: grid; grid-template-columns: 96px 1fr; gap: 6px 14px; margin: 14px 0; }
 .kv dt { color: var(--faint); } .kv dd { margin: 0; overflow-wrap: anywhere; }
 .result { white-space: pre-wrap; background: var(--panel); border: 1px solid color-mix(in srgb, var(--done) 40%, var(--line)); padding: 12px 14px; border-radius: 12px; }
