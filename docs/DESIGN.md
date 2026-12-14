@@ -2,7 +2,7 @@
 
 Status: draft v0.1 (2026-11-26). Sibling project of [agents.away](https://github.com/atretador/agents.away).
 
-agents.teams is a local broker that lets Claude Code, pi and opencode sessions
+agents.teams is a local broker that lets Claude Code, pi, opencode and Codex sessions
 delegate work to each other, talk to each other, and budget the machine's GPU, CPU
 and RAM between them so parallel sessions don't overload it, under rules the user
 controls live from a CLI and a web dashboard.
@@ -28,14 +28,16 @@ Non-goals for v1: remote machines, multiple users, a hosted service.
 
 ```
  Claude Code ─┐                                ┌─ pi adapter       → pi --mode rpc (per worker)
- opencode    ─┼─ MCP (agents-teams mcp, stdio) ┤
+ opencode    ─┤
+ Codex       ─┼─ MCP (agents-teams mcp, stdio) ┤
  pi          ─┴─ pi extension (TS) ────────────┤  agents-teams serve (daemon)
  CLI         ─── agents-teams <cmd> ───────────┤   ├─ event store (SQLite, append-only)
  Dashboard   ─── HTTP + WebSocket (127.0.0.1) ─┤   ├─ policy engine
  Desktop     ─── notify-send actions ──────────┤   ├─ lease manager
  Phone       ─── agents.away ──────────────────┘   ├─ router / mailbox
                                                     ├─ claude adapter  → claude -p stream-json
-                                                    └─ opencode adapter → opencode service HTTP + SSE
+                                                    ├─ opencode adapter → opencode run per turn
+                                                    └─ codex adapter    → codex exec --json per turn
 ```
 
 - One Go binary, `agents-teams`:
@@ -68,13 +70,14 @@ done | failed`), and who it reports to.
 |---|---|---|---|
 | pi | `pi --mode rpc`: `prompt`, `steer`, `follow_up`, `abort`, events, `extension_ui_request` | pi extension registering `at_*` tools | Extension: `pi.sendMessage(…, {deliverAs: "steer" or "followUp"})` |
 | opencode | `opencode run --standalone --format json --session <id>`, one process per turn (the server API is experimental and its permissions are server-wide); permissions are explicit allow/deny | Native MCP (`agents-teams mcp`) | Through the server API |
+| Codex | `codex exec --json`, then `codex exec resume <thread>`, one process per turn; settings (sandbox, approval `never`, MCP server, developer instructions) are `-c` overrides | Native MCP (`agents-teams mcp`) | Through the inbox |
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json`, `--resume <id>` | MCP + skill | Not possible directly: the session runs `agents-teams wait --me` in the background, and it exits when mail arrives |
 | ACP (later) | Generic adapter for other ACP agents | — | — |
 
 How a message is delivered to a worker:
 - **idle:** start a new prompt.
 - **working:** pi gets a `follow_up`, or a `steer` if the message is marked
-  urgent. opencode and Claude get it queued until the turn ends.
+  urgent. opencode, Codex and Claude get it queued until the turn ends.
 
 ## 4. Tools (MCP, and the same set in the pi extension)
 
@@ -204,11 +207,11 @@ action = "deny"
 
 ## 8. Profiles
 
-| Profile | pi | opencode | Claude |
-|---|---|---|---|
-| `read-only` | `--tools read,grep,find,ls` | `edit: deny`, `bash: deny`, `webfetch: deny` | `--allowedTools Read,Grep,Glob` |
-| `edit-worktree` | Full tools, cwd = a new git worktree | Same | Same |
-| `full` | Everything; denied by default policy | Same | Same |
+| Profile | pi | opencode | Claude | Codex |
+|---|---|---|---|---|
+| `read-only` | `--tools read,grep,find,ls` | `edit: deny`, `bash: deny`, `webfetch: deny` | `--allowedTools Read,Grep,Glob` | sandbox `read-only`, web search off |
+| `edit-worktree` | Full tools, cwd = a new git worktree | Same | Same | sandbox `workspace-write` + network, web search live |
+| `full` | Everything; denied by default policy | Same | Same | sandbox `danger-full-access` |
 
 Worktrees are removed when the card is closed. Unmerged ones are listed on the
 card until dealt with.

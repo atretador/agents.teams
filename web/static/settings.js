@@ -118,7 +118,7 @@ const lf = (label, el, sub) => h('label', { class: 'lf' }, h('span', { class: 'l
 
 function callerInfo(c) {
   const base = c.split(':')[0];
-  const names = { user: 'You', claude: 'Claude Code', pi: 'pi sessions', opencode: 'opencode sessions', spawned: 'Spawned workers' };
+  const names = { user: 'You', claude: 'Claude Code', pi: 'pi sessions', opencode: 'opencode sessions', codex: 'Codex sessions', spawned: 'Spawned workers' };
   return { title: c === 'claude' ? 'Claude Code' : (names[base] && (c.includes(':') || base === 'user') ? names[base] : c), base };
 }
 
@@ -267,7 +267,7 @@ function roles() {
 }
 
 // ---- model registry -----------------------------------------------------
-const HARNESSES = ['pi', 'opencode', 'claude'];
+const HARNESSES = ['pi', 'opencode', 'claude', 'codex'];
 const installed = h => !state.config?.installed || !!state.config.installed[h];
 const harnessCfg = () => { const hs = draft.harnesses ||= {}; HARNESSES.forEach((x, i) => { hs[x] ||= { priority: i }; }); return hs; };
 function harnessOrder(all = false) {
@@ -591,7 +591,7 @@ function mapEditor(o, k, label, ph) {
 function guidance() {
   const g = draft.guidance;
   return h('div', null, h('h2', null, 'Global'), h('p', { class: 'dim' }, 'Returned by at_guide() to every caller. Edits take effect on the next call; no skill files change.'), area(g, 'global', 7),
-    mapEditor(g, 'harness', 'Per harness', 'harness (claude, pi, opencode)'), mapEditor(g, 'project', 'Per project', 'project dir glob, e.g. /home/me/game/*'));
+    mapEditor(g, 'harness', 'Per harness', 'harness (claude, pi, opencode, codex)'), mapEditor(g, 'project', 'Per project', 'project dir glob, e.g. /home/me/game/*'));
 }
 
 // ---- raw toml -----------------------------------------------------------

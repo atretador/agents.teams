@@ -5,7 +5,8 @@
 #   ./install.sh --claude         also wire Claude Code: MCP server + skill
 #   ./install.sh --pi             also wire pi: `pi install` the extension + skill
 #   ./install.sh --opencode       also wire opencode: global MCP server + skill
-#   ./install.sh --uninstall      remove what was installed (add --claude/--pi/--opencode to unwire those too)
+#   ./install.sh --codex          also wire Codex: MCP server + skill
+#   ./install.sh --uninstall      remove what was installed (add --claude/--pi/--opencode/--codex to unwire those too)
 #   --no-build    skip `go build` (use the existing binary)
 #   --no-service  do not touch systemd
 #   --dry-run     print the external commands instead of running them
@@ -23,11 +24,12 @@ for a in "$@"; do
     --claude) args+=(claude) ;;
     --pi) args+=(pi) ;;
     --opencode) args+=(opencode) ;;
+    --codex) args+=(codex) ;;
     --uninstall) UNINSTALL=1 ;;
     --no-build) BUILD=0 ;;
     --no-service) args+=(--no-service) ;;
     --dry-run) args+=(--dry-run); DRY=1 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "unknown flag: $a" >&2; exit 2 ;;
   esac
 done

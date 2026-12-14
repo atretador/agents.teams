@@ -6,7 +6,7 @@ issue first so we can agree on the shape before you write it.
 ## Setup
 
 You need Go (the version in `go.mod`) and, to run the dashboard scripts' syntax
-check, Node. The harnesses (Claude Code, pi, opencode) and a model backend are
+check, Node. The harnesses (Claude Code, pi, opencode, Codex) and a model backend are
 only needed for the real-harness tests.
 
 ```sh

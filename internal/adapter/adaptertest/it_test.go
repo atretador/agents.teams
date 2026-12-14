@@ -1,9 +1,9 @@
 // Package adaptertest holds env-gated integration tests that drive real
 // harnesses through the adapter contract. Run:
 //
-//	AT_IT=1 AT_IT_ONLY=pi,claude,opencode go test ./internal/adapter/adaptertest -v -timeout 20m
+//	AT_IT=1 AT_IT_ONLY=pi,claude,opencode,codex go test ./internal/adapter/adaptertest -v -timeout 20m
 //
-// Model overrides: AT_IT_PI_MODEL, AT_IT_CLAUDE_MODEL, AT_IT_OC_MODEL.
+// Model overrides: AT_IT_PI_MODEL, AT_IT_CLAUDE_MODEL, AT_IT_OC_MODEL, AT_IT_CODEX_MODEL (empty = codex default).
 package adaptertest
 
 import (
@@ -16,6 +16,7 @@ import (
 
 	"github.com/atretador/agents.teams/internal/adapter"
 	"github.com/atretador/agents.teams/internal/adapter/claude"
+	"github.com/atretador/agents.teams/internal/adapter/codex"
 	"github.com/atretador/agents.teams/internal/adapter/opencode"
 	"github.com/atretador/agents.teams/internal/adapter/pi"
 )
@@ -37,11 +38,12 @@ func harnesses(t *testing.T) []harness {
 	if os.Getenv("AT_IT") == "" {
 		t.Skip("set AT_IT=1 to run integration tests against real harnesses")
 	}
-	only := env("AT_IT_ONLY", "pi,claude,opencode")
+	only := env("AT_IT_ONLY", "pi,claude,opencode,codex")
 	all := []harness{
 		{"pi", pi.New(), env("AT_IT_PI_MODEL", "local/fast-model")},
 		{"claude", claude.New(), env("AT_IT_CLAUDE_MODEL", "haiku")},
 		{"opencode", opencode.New(), env("AT_IT_OC_MODEL", "opencode/deepseek-v4.1-flash-free")},
+		{"codex", codex.New(), os.Getenv("AT_IT_CODEX_MODEL")},
 	}
 	var out []harness
 	for _, h := range all {

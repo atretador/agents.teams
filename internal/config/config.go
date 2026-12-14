@@ -21,7 +21,7 @@ type Config struct {
 	Policy     Policy                `toml:"policy" json:"policy"`
 	Classes    map[string]string     `toml:"classes" json:"classes"` // provider -> local|cloud|claude (overrides inference)
 	Limits     Limits                `toml:"limits" json:"limits"`
-	Harnesses  map[string]HarnessCfg `toml:"harnesses" json:"harnesses"` // pi | opencode | claude -> priority, disabled
+	Harnesses  map[string]HarnessCfg `toml:"harnesses" json:"harnesses"` // pi | opencode | claude | codex -> priority, disabled
 	Providers  map[string]Provider   `toml:"providers" json:"providers"` // what a provider's models share
 	Models     map[string]Model      `toml:"models" json:"models"`       // model registry, keyed "provider:model"
 	Roles      map[string]Role       `toml:"roles" json:"roles"`
@@ -108,7 +108,7 @@ type Role struct {
 	Models      RoleModels `toml:"models" json:"models"`     // registry models by priority (lower first)
 	Guidance    string     `toml:"guidance" json:"guidance"` // appended to the worker's system prompt
 	Budget      Budget     `toml:"budget" json:"budget"`
-	Thinking    string     `toml:"thinking" json:"thinking,omitempty"` // reasoning effort for this role's workers (pi: off..xhigh, claude: low..max, opencode: model variant); empty = harness default
+	Thinking    string     `toml:"thinking" json:"thinking,omitempty"` // reasoning effort for this role's workers (pi: off..xhigh, claude: low..max, opencode: model variant, codex: minimal..xhigh); empty = harness default
 	Color       string     `toml:"color" json:"color,omitempty"`       // dashboard card colour, "#rrggbb"; empty = automatic
 	Skills      []string   `toml:"skills" json:"skills,omitempty"`     // extra skills for this role, added to [workers].skills
 }
@@ -193,12 +193,13 @@ func Default() *Config {
 		},
 		Classes:   map[string]string{},
 		Limits:    Limits{Class: map[string]int{"claude": 2}, MaxSpawned: 8, WhenFull: "reject"},
-		Harnesses: map[string]HarnessCfg{"pi": {Priority: 0}, "opencode": {Priority: 1}, "claude": {Priority: 2}},
+		Harnesses: map[string]HarnessCfg{"pi": {Priority: 0}, "opencode": {Priority: 1}, "claude": {Priority: 2}, "codex": {Priority: 3}},
 		Providers: map[string]Provider{
 			"local": {Type: "local", Limit: 1, BlockedBy: []string{"gpu"},
 				Note: "placeholder: rename to your local server's provider and set limit to its parallel requests"},
 			"opencode":  {Type: "cloud"},
 			"anthropic": {Type: "cloud"},
+			"openai":    {Type: "cloud"},
 		},
 		Models: map[string]Model{
 			"local:fast-model":                  {Harness: map[string]string{"pi": "local/fast-model"}, Note: "placeholder"},
@@ -240,6 +241,7 @@ func Default() *Config {
 			}},
 			"pi:*":       {Roles: []string{"explorer", "reviewer", "implementer"}},
 			"opencode:*": {Roles: []string{"explorer", "reviewer", "implementer"}},
+			"codex:*":    {Roles: []string{"explorer", "reviewer", "implementer"}},
 			"spawned:*":  {Roles: []string{"explorer"}},
 			"user":       {Roles: []string{"*"}},
 		},

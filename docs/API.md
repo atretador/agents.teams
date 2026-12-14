@@ -28,7 +28,7 @@ HTTP 401 for bad token). Error codes: `bad_request`, `not_found`, `denied`, `con
 
 | Method | Params | Result |
 |---|---|---|
-| `register` | `{harness: "claude"\|"pi"\|"opencode", cwd, pid, name?, model?}` | `{agent_id}` — an attached participant. Liveness is tracked by `pid`. Re-registering the same pid returns the same id. |
+| `register` | `{harness: "claude"\|"pi"\|"opencode"\|"codex", cwd, pid, name?, model?}` | `{agent_id}` — an attached participant. Liveness is tracked by `pid`. Re-registering the same pid returns the same id. |
 | `unregister` | `{}` | `{}` |
 | `activity` | `{state: "working"\|"idle", model?}` | `{}` — an attached session reports when it runs a turn (and model switches), so its model's capacity counts it (`models.*.attached`). The pi extension sends it; Claude Code and opencode sessions don't. |
 | `agents.list` | `{all?: bool}` | `{agents: [Agent]}` (live only unless `all`) |

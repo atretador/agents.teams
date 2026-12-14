@@ -3,7 +3,7 @@
 //
 // Identity: a spawned worker has AT_AGENT_ID in its environment. Otherwise the
 // shim registers an attached participant with pid = its parent (the harness
-// process: Claude Code or opencode) and harness = AT_HARNESS, or a guess from
+// process: Claude Code, opencode or Codex) and harness = AT_HARNESS, or a guess from
 // the parent's process name.
 package mcp
 
@@ -114,6 +114,8 @@ func detectHarness() string {
 	switch {
 	case strings.Contains(s, "opencode"):
 		return "opencode"
+	case strings.TrimSpace(string(comm)) == "codex" || strings.Contains(s, "@openai/codex"):
+		return "codex"
 	case strings.Contains(s, "pi-coding-agent") || strings.TrimSpace(string(comm)) == "pi":
 		return "pi"
 	default:
@@ -264,7 +266,7 @@ func Run(ctx context.Context, socket string, r io.Reader, w io.Writer) error {
 				"protocolVersion": pv,
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "agents-teams", "version": "0.1.0"},
-				"instructions": "agents.teams lets you delegate to other agents (pi, opencode, Claude) and coordinate shared GPU/CPU. " +
+				"instructions": "agents.teams lets you delegate to other agents (pi, opencode, Codex, Claude) and coordinate shared GPU/CPU. " +
 					"Call at_guide before delegating and follow it: only the roles it returns exist for you. " +
 					"Lease resources (at_lease_acquire) before heavy GPU/CPU work and release them after.",
 			})

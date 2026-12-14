@@ -1,5 +1,5 @@
 // Package adapter defines how the broker drives one headless worker of a given
-// harness (pi, claude, opencode). Each harness lives in its own subpackage and
+// harness (pi, claude, opencode, codex). Each harness lives in its own subpackage and
 // implements Adapter. The broker only ever sees these normalized types.
 package adapter
 
@@ -29,7 +29,8 @@ const (
 type Spec struct {
 	AgentID string // broker id, e.g. "pi-3"; also exported to the child as AT_AGENT_ID
 	// Model is "provider/model-id" for pi and opencode (e.g. "local/qwen3-coder"),
-	// or a Claude model alias/id for claude (e.g. "sonnet", "claude-sonnet-5-5"). Empty = harness default.
+	// a Claude model alias/id for claude (e.g. "sonnet", "claude-sonnet-5-5"), or a Codex model
+	// name for codex (its -m). Empty = harness default.
 	Model        string
 	Cwd          string
 	Thinking     string // reasoning effort / variant from the role; empty = harness default
@@ -40,7 +41,7 @@ type Spec struct {
 	// ResumeSession, if set, resumes a previous harness session id instead of starting fresh.
 	ResumeSession string
 	// Connect is how the worker reaches the broker so it can use the at_* tools itself.
-	// MCPCommand runs the stdio MCP shim (claude, opencode); PiExtension is the path to
+	// MCPCommand runs the stdio MCP shim (claude, opencode, codex); PiExtension is the path to
 	// the pi extension file (pi). Either may be empty: then the worker gets no at_* tools.
 	MCPCommand  []string // e.g. ["/home/u/.local/bin/agents-teams", "mcp"]
 	PiExtension string   // e.g. "/home/u/.local/share/agents-teams/pi-extension/index.ts"
@@ -99,7 +100,7 @@ type Worker interface {
 
 // Adapter starts workers for one harness.
 type Adapter interface {
-	Harness() string // "pi" | "claude" | "opencode"
+	Harness() string // "pi" | "claude" | "opencode" | "codex"
 	Start(ctx context.Context, spec Spec) (Worker, error)
 }
 

@@ -1,6 +1,6 @@
 ---
 name: agents-teams
-description: Delegate work to, and receive work from, other coding agents (Claude Code, pi, opencode) through the local agents.teams broker. Use when a task could go to a cheaper or local model through one of the roles at_guide grants you (e.g. exploration, research, running tests), when you need a shared resource such as the GPU or many CPU threads, or when an agents.teams message or question arrives. Needs the agents-teams MCP server (tools named at_*).
+description: Delegate work to, and receive work from, other coding agents (Claude Code, pi, opencode, Codex) through the local agents.teams broker. Use when a task could go to a cheaper or local model through one of the roles at_guide grants you (e.g. exploration, research, running tests), when you need a shared resource such as the GPU or many CPU threads, or when an agents.teams message or question arrives. Needs the agents-teams MCP server (tools named at_*).
 ---
 
 # agents.teams

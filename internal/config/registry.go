@@ -16,7 +16,7 @@ import (
 // not disabled.
 
 // HarnessNames are the harnesses agents.teams can run workers on.
-var HarnessNames = []string{"pi", "opencode", "claude"}
+var HarnessNames = []string{"pi", "opencode", "claude", "codex"}
 
 func knownHarness(h string) bool {
 	for _, x := range HarnessNames {
@@ -368,7 +368,7 @@ func (c *Config) LeaseResources() map[string]Resource {
 func (c *Config) validateRegistry() error {
 	for h := range c.Harnesses {
 		if !knownHarness(h) {
-			return fmt.Errorf("harnesses.%s: unknown harness (pi, opencode or claude)", h)
+			return fmt.Errorf("harnesses.%s: unknown harness (pi, opencode, claude or codex)", h)
 		}
 	}
 	for name := range c.Resources {

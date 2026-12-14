@@ -19,6 +19,7 @@ import (
 
 	"github.com/atretador/agents.teams/internal/adapter"
 	"github.com/atretador/agents.teams/internal/adapter/claude"
+	"github.com/atretador/agents.teams/internal/adapter/codex"
 	"github.com/atretador/agents.teams/internal/adapter/opencode"
 	"github.com/atretador/agents.teams/internal/adapter/pi"
 	"github.com/atretador/agents.teams/internal/api"
@@ -32,18 +33,18 @@ import (
 	"github.com/atretador/agents.teams/web"
 )
 
-const usage = `agents-teams — local broker for Claude Code, pi and opencode agents
+const usage = `agents-teams — local broker for Claude Code, pi, opencode and Codex agents
 
 Daemon:
   serve                          run the broker (systemd: agents-teams.service)
-  mcp                            stdio MCP server for Claude Code / opencode
+  mcp                            stdio MCP server for Claude Code / opencode / Codex
   dashboard                      open the dashboard in the browser
 
 Setup:
-  install [claude] [pi] [opencode | all] [--no-service] [--dry-run]
+  install [claude] [pi] [opencode] [codex | all] [--no-service] [--dry-run]
                                  install the systemd user service and wire the named harnesses
                                  (MCP server / extension + skill); safe to re-run
-  uninstall [claude] [pi] [opencode | all] [--no-service] [--dry-run]
+  uninstall [claude] [pi] [opencode] [codex | all] [--no-service] [--dry-run]
 
 Overview:
   status                         agents, open tasks, leases, approvals, #ops
@@ -145,7 +146,7 @@ func serve() error {
 	dash := "http://" + cfg.Server.Listen + "/"
 	b, err := broker.New(broker.Options{
 		Store: st, Config: cfg, ConfigRaw: raw,
-		Adapters:   map[string]adapter.Adapter{"pi": pi.New(), "claude": claude.New(), "opencode": opencode.New()},
+		Adapters:   map[string]adapter.Adapter{"pi": pi.New(), "claude": claude.New(), "opencode": opencode.New(), "codex": codex.New()},
 		MCPCommand: []string{self, "mcp"}, PiExtension: piExt, Socket: socket,
 		DashboardURL: dash + "?token=" + tok,
 		Logger:       log.New(os.Stderr, "", log.LstdFlags),

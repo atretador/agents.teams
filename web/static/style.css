@@ -107,8 +107,8 @@ button.paused-on { background: color-mix(in srgb, var(--needs) 20%, var(--panel2
 
 /* harness marks: small monograms so each agent reads at a glance */
 .hm { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; font: 700 11px/1 var(--sans); flex: none; color: var(--hc); background: color-mix(in srgb, var(--hc) 18%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hc) 38%, transparent); }
-.hm-claude { --hc: #e0a96d; } .hm-pi { --hc: #5fd0c4; } .hm-opencode { --hc: #f08ab5; } .hm-other { --hc: var(--dim); }
-@media (prefers-color-scheme: light) { .hm-claude { --hc: #a8650f; } .hm-pi { --hc: #0f8579; } .hm-opencode { --hc: #c43c78; } }
+.hm-claude { --hc: #e0a96d; } .hm-pi { --hc: #5fd0c4; } .hm-opencode { --hc: #f08ab5; } .hm-codex { --hc: #9aa7ff; } .hm-other { --hc: var(--dim); }
+@media (prefers-color-scheme: light) { .hm-claude { --hc: #a8650f; } .hm-pi { --hc: #0f8579; } .hm-opencode { --hc: #c43c78; } .hm-codex { --hc: #3f4fc4; } }
 
 /* ---- live strip (header) ---- */
 #header { display: flex; align-items: center; gap: 20px; padding: 14px 28px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 92%, var(--panel)); flex-wrap: wrap; min-height: 68px; }

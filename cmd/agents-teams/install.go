@@ -126,6 +126,15 @@ func (in *installer) claudeSkill() string {
 func (in *installer) piSkill() string {
 	return filepath.Join(home(), ".pi", "agent", "skills", "agents-teams")
 }
+func (in *installer) codexHome() string {
+	if d := os.Getenv("CODEX_HOME"); d != "" {
+		return d
+	}
+	return filepath.Join(home(), ".codex")
+}
+func (in *installer) codexSkill() string {
+	return filepath.Join(in.codexHome(), "skills", "agents-teams")
+}
 func (in *installer) ocDir() string { return filepath.Join(xdgConfig(), "opencode") }
 
 func (in *installer) ocConfigs() []string {
@@ -254,6 +263,25 @@ func (in *installer) opencode() error {
 	return nil
 }
 
+func (in *installer) codex() error {
+	in.say("wiring Codex")
+	switch {
+	case !have("codex"):
+		in.say("codex not found; skipped MCP registration")
+	case !in.dry && exec.Command("codex", "mcp", "get", "agents-teams").Run() == nil:
+		in.say("codex MCP server already registered")
+	default:
+		if err := in.run("codex", "mcp", "add", "agents-teams", "--", in.exe, "mcp"); err != nil {
+			return err
+		}
+	}
+	if err := in.writeTree("skills/codex/agents-teams", in.codexSkill()); err != nil {
+		return err
+	}
+	in.say("skill installed to %s", in.codexSkill())
+	return nil
+}
+
 // ---- uninstall
 
 func (in *installer) ocRemoveMCP() {
@@ -304,6 +332,11 @@ func (in *installer) uninstall(harnesses []string, service bool) {
 		case "opencode":
 			in.ocRemoveMCP()
 			in.remove(filepath.Join(in.ocDir(), "skills", "agents-teams"))
+		case "codex":
+			if have("codex") {
+				in.try("codex", "mcp", "remove", "agents-teams")
+			}
+			in.remove(in.codexSkill())
 		}
 	}
 	in.remove(in.piExt())
@@ -312,23 +345,23 @@ func (in *installer) uninstall(harnesses []string, service bool) {
 
 // cmdInstall implements `install` and `uninstall`:
 //
-//	agents-teams install [claude] [pi] [opencode] [all] [--no-service] [--dry-run]
+//	agents-teams install [claude] [pi] [opencode] [codex] [all] [--no-service] [--dry-run]
 func cmdInstall(args []string, uninstall bool) error {
 	in := &installer{}
 	service := true
 	var hs []string
 	for _, a := range args {
 		switch a {
-		case "claude", "pi", "opencode":
+		case "claude", "pi", "opencode", "codex":
 			hs = append(hs, a)
 		case "all":
-			hs = []string{"claude", "pi", "opencode"}
+			hs = []string{"claude", "pi", "opencode", "codex"}
 		case "--no-service":
 			service = false
 		case "--dry-run":
 			in.dry = true
 		default:
-			return fmt.Errorf("unknown argument %q (use claude, pi, opencode, all, --no-service, --dry-run)", a)
+			return fmt.Errorf("unknown argument %q (use claude, pi, opencode, codex, all, --no-service, --dry-run)", a)
 		}
 	}
 	exe, err := os.Executable()
@@ -363,6 +396,8 @@ func cmdInstall(args []string, uninstall bool) error {
 			err = in.pi()
 		case "opencode":
 			err = in.opencode()
+		case "codex":
+			err = in.codex()
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", h, err)

@@ -3,14 +3,14 @@
 [![CI](https://github.com/atretador/agents.teams/actions/workflows/ci.yml/badge.svg)](https://github.com/atretador/agents.teams/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/atretador/agents.teams)](https://github.com/atretador/agents.teams/releases)
 
-A local broker that lets **Claude Code, pi and opencode** sessions delegate work to
+A local broker that lets **Claude Code, pi, opencode and Codex** sessions delegate work to
 each other, message each other, and budget the machine's GPU, CPU and RAM between
 them so parallel sessions don't overload it, under rules you control live from a
 CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/agents.away).
 
 - **Any direction:** a pi session can hand implementation to a Claude worker,
-  Claude can dispatch local-model explorers on pi, opencode workers can be
-  research helpers, and so on.
+  Claude can dispatch local-model explorers on pi, opencode or Codex workers
+  can be research helpers, and so on.
 - **Two-way:** you or an agent can send a worker a message, steer it, or abort
   it, and a worker can ask its parent or you a question. Results come back to
   whoever delegated.
@@ -53,7 +53,7 @@ From a release binary or `go install` (Linux with systemd; elsewhere pass `--no-
 ```sh
 go install github.com/atretador/agents.teams/cmd/agents-teams@latest   # or download a release binary
 agents-teams install claude            # service + Claude Code: MCP server and skill
-agents-teams install pi opencode       # any mix of claude, pi, opencode (or `all`)
+agents-teams install pi opencode       # any mix of claude, pi, opencode, codex (or `all`)
 agents-teams install --dry-run all     # print what it would do
 agents-teams uninstall all
 agents-teams dashboard                 # opens http://127.0.0.1:7878/?token=…
@@ -61,11 +61,11 @@ agents-teams dashboard                 # opens http://127.0.0.1:7878/?token=…
 
 `install` writes the systemd user unit, the pi extension copy and each harness's
 skill from files embedded in the binary, and registers the MCP server through the
-harness's own CLI (`claude mcp add`, `pi install`, `opencode mcp add`). It is safe
+harness's own CLI (`claude mcp add`, `pi install`, `opencode mcp add`, `codex mcp add`). It is safe
 to re-run, backs up opencode's config first, and skips a harness whose CLI is not
 installed. Re-running restarts the broker, which interrupts live workers.
 
-From a checkout, `./install.sh [--claude] [--pi] [--opencode]` builds the binary
+From a checkout, `./install.sh [--claude] [--pi] [--opencode] [--codex]` builds the binary
 into `~/.local/bin` and then does the same (`--uninstall`, `--no-service`,
 `--dry-run` also work).
 
@@ -199,6 +199,7 @@ sandbox.
 | Claude Code | MCP shim `agents-teams mcp` + skill | `claude -p` stream-json (multi-turn, interrupt, steer) | No push: it runs `agents-teams wait --agent <id>` in the background, which exits when mail arrives |
 | pi | pi extension (`at_*` tools, `/teams`) | `pi --mode rpc` | Yes: the extension injects inbox events and starts a turn |
 | opencode | MCP shim + skill | `opencode run --standalone` per turn, sharing one session | Through the inbox (`at_inbox` / `at_wait`) |
+| Codex | MCP shim + skill | `codex exec --json` per turn, resuming one thread | Through the inbox (`at_inbox` / `at_wait`) |
 
 Workers get the same `at_*` tools, so they can ask questions, take leases and,
 if the policy allows it, delegate further.
@@ -219,7 +220,7 @@ agents-teams export --since 2026-11-01T00:00:00Z > audit.jsonl
 ## Default policy (all editable)
 
 - Claude sees `explorer`, `researcher` and `tester`.
-- pi and opencode sessions also see `reviewer` and `implementer`.
+- pi, opencode and Codex sessions also see `reviewer` and `implementer`.
 - Spawned workers see only `explorer`.
 - Delegating to Claude asks you first.
 - Workers may not start more local-model work; it becomes a backlog card
@@ -232,7 +233,7 @@ agents-teams export --since 2026-11-01T00:00:00Z > audit.jsonl
 
 ```sh
 go test ./...                                  # unit tests + broker tests with a fake adapter
-AT_IT=1 go test ./internal/adapter/adaptertest # real harness runs (local pi model, claude haiku, opencode)
+AT_IT=1 go test ./internal/adapter/adaptertest # real harness runs (local pi model, claude haiku, opencode, codex)
 go run web/devserver/main.go                   # dashboard against a mock broker on :7979 (token "dev")
 ```
 
@@ -255,5 +256,11 @@ Run a sandboxed broker without touching your real setup:
   wandering off, not a security boundary.
 - **opencode workers** run one process per turn. Steering takes effect at the
   next turn, and tool start/end events arrive together.
+- **Codex workers** also run one process per turn (`codex exec`, then
+  `codex exec resume <thread>`), so steering takes effect at the next turn. Codex
+  has no "shell but no edits" mode: the `shell` profile uses the
+  `workspace-write` sandbox, and the tester role's guidance is what keeps it
+  from editing source. Your `~/.codex/config.toml` is still loaded (auth, model
+  providers).
 - **Attached Claude Code sessions** can't be interrupted from outside. Messages
   wait in the inbox until the session's background `wait` wakes it.

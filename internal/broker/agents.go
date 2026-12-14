@@ -84,9 +84,9 @@ type RegisterParams struct {
 
 func (b *Broker) Register(p RegisterParams) (string, error) {
 	switch p.Harness {
-	case "claude", "pi", "opencode":
+	case "claude", "pi", "opencode", "codex":
 	default:
-		return "", errf("bad_request", "harness must be claude, pi or opencode")
+		return "", errf("bad_request", "harness must be claude, pi, opencode or codex")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -552,7 +552,7 @@ func (b *Broker) pushToAgentLocked(id, text string, mode adapter.Mode) bool {
 	select {
 	case a.outbox <- delivery{text: text, mode: mode}:
 		// pi and claude merge a steer into the running turn; everything else gets its own turn
-		if a.busy && (mode != adapter.ModeSteer || a.Harness == "opencode") {
+		if a.busy && (mode != adapter.ModeSteer || a.Harness == "opencode" || a.Harness == "codex") {
 			a.pendingIn++
 		}
 		a.busy = true
