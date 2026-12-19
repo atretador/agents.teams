@@ -216,6 +216,13 @@ func (b *Broker) startWorker(taskID string) {
 	var lastErr error
 	for i, cand := range cands {
 		b.mu.Lock()
+		if b.down[cand] != nil { // out of the rotation after a provider error
+			if i == 0 && hasRes && cand == res.entry {
+				b.releaseLeasesLocked(res.leases)
+			}
+			b.mu.Unlock()
+			continue
+		}
 		var leases []string
 		if i == 0 && hasRes && cand == res.entry {
 			leases = res.leases
@@ -279,8 +286,16 @@ func (b *Broker) startWorker(taskID string) {
 			b.mu.Unlock()
 		}
 
+		resume, prompt := t.Resume, ""
+		if t.ResumeKind == "failover" && t.Failover != nil {
+			// a session resumes only on its own harness; elsewhere the new worker gets a handoff
+			if harness != t.Failover.Harness {
+				resume = ""
+			}
+			prompt = b.failoverPrompt(t, resume != "", cwd)
+		}
 		spec := adapter.Spec{
-			AgentID: id, Model: mdl, Thinking: role.Thinking, ResumeSession: t.Resume, Cwd: cwd, Profile: adapter.Profile(t.Profile),
+			AgentID: id, Model: mdl, Thinking: role.Thinking, ResumeSession: resume, Cwd: cwd, Profile: adapter.Profile(t.Profile),
 			Skills:       workerSkills(b.cfg.Workers.Skills, role.Skills),
 			SystemAppend: b.workerSystemPrompt(a, t, role),
 			Env:          map[string]string{"AT_AGENT_ID": id, "AT_SOCKET": b.opts.Socket},
@@ -304,7 +319,7 @@ func (b *Broker) startWorker(taskID string) {
 		a.outbox = make(chan delivery, 64)
 		go b.deliverLoop(a.ID, w, a.outbox)
 		go b.pump(a.ID, w)
-		a.outbox <- delivery{text: b.taskPrompt(t), mode: adapter.ModePrompt}
+		a.outbox <- delivery{text: firstNonEmpty(prompt, b.taskPrompt(t)), mode: adapter.ModePrompt}
 		b.saveAgent(a)
 		b.mu.Unlock()
 		return
@@ -416,7 +431,15 @@ func (b *Broker) pump(id string, w adapter.Worker) {
 			b.saveAgent(a)
 			b.setStateLocked(a, "idle")
 			if t != nil && ev.IsError && a.pendingIn == 0 && t.State != model.TaskDone && a.budgetPhase != "status" {
-				// the backend ended the turn with an error (a device budget, a provider failure): that is a failed task, not a completed one
+				// the backend ended the turn with an error. A provider error (endpoint down, rate or usage
+				// limit, unknown model): the model leaves the rotation and the task moves to the next one.
+				if kind := adapter.ProviderErrorKind(ev.Err); kind != "" && a.Kind == "spawned" && a.modelEntry != "" {
+					b.markDownLocked(a.modelEntry, kind, ev.Err)
+					if b.failoverLocked(a, t, kind, ev.Err, w) {
+						break
+					}
+				}
+				// anything else (a device budget, a tool or harness failure) is a failed task, not a completed one
 				t.Result = ev.Text
 				b.finishTaskLocked(t, "failed", ev.Text)
 			} else if t != nil {

@@ -395,7 +395,11 @@ func (w *worker) handleResult(ev *rawLine) {
 	w.aborted = false
 	w.mu.Unlock()
 	w.em.Emit(adapter.Event{Kind: adapter.EvUsage, Usage: u})
-	w.em.Emit(adapter.Event{Kind: adapter.EvTurnEnd, Text: text, IsError: isErr})
+	te := adapter.Event{Kind: adapter.EvTurnEnd, Text: text, IsError: isErr}
+	if isErr {
+		te.Err = firstNonEmpty(ev.Result, ev.Subtype) // not lastText: that is the model's own reply
+	}
+	w.em.Emit(te)
 	if hasNext {
 		if err := w.write(userMsg(next)); err != nil {
 			w.mu.Lock()
@@ -429,4 +433,13 @@ func (a *Adapter) Available() bool {
 	}
 	_, err := exec.LookPath(bin)
 	return err == nil
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, x := range s {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
 }

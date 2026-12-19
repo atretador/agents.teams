@@ -80,6 +80,9 @@ func TestModelError(t *testing.T) {
 		}
 		if e.Kind == adapter.EvTurnEnd && e.IsError && strings.Contains(e.Text, "401") {
 			gotEnd = true
+			if adapter.ProviderErrorKind(e.Err) != adapter.ProviderAuth {
+				t.Errorf("Err %q should read as a refused key", e.Err)
+			}
 		}
 	}
 	if !gotErr || !gotEnd {

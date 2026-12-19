@@ -89,6 +89,35 @@ type Task struct {
 	ResumeKind  string `json:"resume_kind,omitempty"`
 	ResumedFrom string `json:"resumed_from,omitempty"`
 	Note        string `json:"note,omitempty"`
+	// Failover is set when a provider error stopped the task's worker and the task moved on to
+	// the next model in its chain (ResumeKind "failover"); Failovers counts the moves.
+	Failover  *Failover `json:"failover,omitempty"`
+	Failovers int       `json:"failovers,omitempty"`
+}
+
+// Failover records the worker a provider error stopped, for the one that carries on.
+type Failover struct {
+	Agent   string    `json:"agent"`   // the stopped worker
+	Entry   string    `json:"entry"`   // its registry entry (harness:model chain key)
+	Model   string    `json:"model"`   // harness:model it ran
+	Harness string    `json:"harness"` // the next worker resumes its session only on the same harness
+	Session string    `json:"session,omitempty"`
+	Kind    string    `json:"kind"` // adapter.Provider* kind
+	Error   string    `json:"error"`
+	At      time.Time `json:"at"`
+}
+
+// ModelDown is a model taken out of the rotation after a provider error. A probe asks it for a
+// one-word reply every few minutes; the first good answer brings it back.
+type ModelDown struct {
+	Entry     string    `json:"entry"`
+	Label     string    `json:"label"`
+	Kind      string    `json:"kind"`
+	Reason    string    `json:"reason"`
+	Since     time.Time `json:"since"`
+	LastProbe time.Time `json:"last_probe,omitempty"`
+	NextProbe time.Time `json:"next_probe"`
+	ProbeNote string    `json:"probe_note,omitempty"` // what the last probe got back
 }
 
 type Post struct {

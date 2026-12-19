@@ -191,18 +191,19 @@ func (b *Broker) Guide(callerID string) (model.Guide, error) {
 }
 
 type Status struct {
-	Agents    []model.Agent    `json:"agents"`
-	Tasks     []model.Task     `json:"tasks"`
-	Leases    []model.Lease    `json:"leases"`
-	Resources []model.Resource `json:"resources"`
-	Approvals []model.Approval `json:"approvals"`
-	Questions []model.Question `json:"questions"`
-	Ops       []model.Post     `json:"ops"`
-	Master    bool             `json:"master"`
-	Paused    bool             `json:"paused"`
-	You       string           `json:"you"`
-	Seq       int64            `json:"seq"`
-	DBBytes   int64            `json:"db_bytes"`
+	Agents    []model.Agent     `json:"agents"`
+	Tasks     []model.Task      `json:"tasks"`
+	Leases    []model.Lease     `json:"leases"`
+	Resources []model.Resource  `json:"resources"`
+	Approvals []model.Approval  `json:"approvals"`
+	Questions []model.Question  `json:"questions"`
+	Ops       []model.Post      `json:"ops"`
+	Master    bool              `json:"master"`
+	Paused    bool              `json:"paused"`
+	You       string            `json:"you"`
+	Seq       int64             `json:"seq"`
+	Down      []model.ModelDown `json:"models_down"` // models out of the rotation after a provider error
+	DBBytes   int64             `json:"db_bytes"`
 }
 
 func (b *Broker) Status(callerID string) Status {
@@ -218,6 +219,7 @@ func (b *Broker) Status(callerID string) Status {
 	}
 	b.mu.Lock()
 	s.Master, s.Paused, s.Seq = b.cfg.Policy.Master, b.paused, b.seq
+	s.Down = b.modelsDownLocked()
 	b.mu.Unlock()
 	return s
 }

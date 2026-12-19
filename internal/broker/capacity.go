@@ -348,6 +348,10 @@ func (b *Broker) tryStartLocked(t *model.Task, now time.Time, extra int) string 
 	var why []string
 	for _, c := range t.Candidates {
 		label := b.targetLocked(c).Label()
+		if d := b.down[c]; d != nil {
+			why = append(why, label+": out of the rotation after a provider error ("+d.Kind+"), probed every "+probeEvery.String())
+			continue
+		}
 		ids, notes, r := b.reserveNotedLocked(c, firstNonEmpty(t.CreatedBy, "user"), t.ID, fmt.Sprintf("worker for %s (%s on %s)", t.ID, firstNonEmpty(t.Role, "task"), label))
 		if r == "" {
 			b.reserved[t.ID] = reservation{entry: c, leases: ids, notes: notes}

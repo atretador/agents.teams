@@ -20,6 +20,13 @@ CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/a
   each task onto its existing harness session instead of starting over. We know
   because twelve subagents in flight through a real power cut all resumed
   flawlessly on reboot.
+- **Rides out provider outages:** when a model's provider fails mid-task (endpoint
+  down, overloaded, rate or usage limit, unknown model), the task moves to the next
+  model in its role's chain: the same session on the new model when it is on the
+  same harness, otherwise a fresh worker in the same worktree with a handoff (the
+  task, the error, the git state, what the last worker said and ran). The failed
+  model leaves the rotation, shown on the board, and is probed with "Reply with
+  just: hi" every 5 minutes until it answers.
 - **Your rules:**
   - Role grants decide which roles each caller sees at all.
   - Policy rules decide allow, ask or deny per caller, model class (local /

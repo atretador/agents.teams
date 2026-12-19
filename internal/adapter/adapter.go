@@ -65,11 +65,14 @@ const (
 
 // Event is one normalized event from a worker.
 type Event struct {
-	Kind       EventKind
-	Text       string
-	Tool       string
-	Detail     string
-	IsError    bool
+	Kind    EventKind
+	Text    string
+	Tool    string
+	Detail  string
+	IsError bool
+	// Err is the error itself on an EvTurnEnd with IsError, apart from Text (which may be the
+	// model's last reply): what ProviderErrorKind looks at.
+	Err        string
 	QuestionID string
 	Options    []string
 	Session    string

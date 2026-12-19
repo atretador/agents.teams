@@ -41,7 +41,8 @@ HTTP 401 for bad token). Error codes: `bad_request`, `not_found`, `denied`, `con
 | Method | Params | Result |
 |---|---|---|
 | `guide` | `{}` | `Guide` (see types). Only the caller's granted roles are included. |
-| `status` | `{}` | `{agents: [Agent], tasks: [Task] (not done), leases: [Lease], resources: [Resource], approvals: [Approval] (pending), ops: [Post] (last 10), master: bool, paused: bool}` |
+| `status` | `{}` | `{agents: [Agent], tasks: [Task] (not done), leases: [Lease], resources: [Resource], approvals: [Approval] (pending), ops: [Post] (last 10), master: bool, paused: bool, models_down: [ModelDown]}` |
+| `models.down` | `{}` | `{models_down: [ModelDown]}` — models out of the rotation after a provider error |
 
 ### Delegation & messaging
 
@@ -99,6 +100,7 @@ Task states: `backlog`, `queued`, `pending_approval`, `working`, `needs_user`, `
 | `brokers.test` | `{name, broker?: {type, url}}` | `{output}` — runs the backend's connection test; `broker` tests unsaved settings |
 | `brokers.runtimes` | `{name, broker?: {type, url}}` | `{runtimes: [{name, status}]}` — the runtimes the broker offers |
 | `managed.status` | `{broker, runtime}` | `{status}` — a runtime's status (`ready`, `starting`, `error`, ...) |
+| `models.probe` | `{entry, clear?: bool}` | `{ok}` — probe a model that is out of the rotation now; `clear` brings it back without a probe |
 | `export` | `{since?: RFC3339, types?: [string]}` | streamed JSONL is CLI-only; RPC returns `{events: [Event]}` (max 10000) |
 
 ## Server-sent events
@@ -113,7 +115,11 @@ Agent    {id, kind: "attached"|"spawned", harness, model, role, cwd, pid, state,
           started_at, usage: {input_tokens, output_tokens, cost_usd}, turns}
           // state: idle | working | waiting_user | waiting_peer | queued | exited
 Task     {id, title, body, state, role, agent_id, created_by, project_dir, worktree, chain: [agent ids],
-          outcome, result, created_at, updated_at, budget: {max_turns, max_tokens, max_minutes}}
+          outcome, result, created_at, updated_at, budget: {max_turns, max_tokens, max_minutes},
+          failover?: {agent, entry, model, harness, session, kind, error, at}, failovers}
+          // failover: the worker a provider error stopped; the task moved on to the next model
+ModelDown {entry, label, kind: "unavailable"|"rate_limit"|"quota"|"model"|"auth", reason, since,
+          last_probe, next_probe, probe_note} // probed with "Reply with just: hi" every 5 minutes
 Post     {id, channel, author, text, ts}
 Event    {seq, ts, type, agent?, task?, to?, data: {...}}
 Lease    {id, resource, amount, exclusive, owner, reason, acquired_at, expires_at}
@@ -132,7 +138,8 @@ Event `type` values:
 `agent.registered`, `agent.state`, `agent.exited`, `agent.text`, `agent.tool`, `agent.usage`,
 `message`, `question`, `answer`, `task.created`, `task.updated`, `task.result`, `post`,
 `approval.requested`, `approval.decided`, `policy.denied`, `delegate.busy`, `lease.granted`, `lease.released`,
-`lease.expired`, `config.changed`, `master.changed`, `pause.changed`.
+`lease.expired`, `config.changed`, `master.changed`, `pause.changed`,
+`task.failover`, `model.down`, `model.probe`, `model.up`.
 
 ## MCP tools (mapping)
 

@@ -262,6 +262,16 @@ roles = ["explorer"]
 
 - Chains fall back in order when a model is down, over its cap, or behind a
   GPU lease. Each fallback is logged on the card.
+- A provider error in the middle of a task (endpoint down, overloaded, 5xx, rate
+  or usage limit, unknown model, refused key) moves the task to the next model in
+  its chain rather than failing it. On the same harness the new worker resumes the
+  stopped worker's session on the new model, so it keeps the context. On another
+  harness it starts fresh in the same directory (worktree, branch and uncommitted
+  changes kept) with a handoff: the task, the error, the git state, and the stopped
+  worker's last messages, tool calls and edited files from the event log. The
+  failed model leaves the rotation and is probed with "Reply with just: hi" every
+  5 minutes; the first good answer brings it back (`#ops` says when it goes and
+  returns). Other errors fail the task as before.
 - The first run imports the user's existing pi roles (`scout`, `planner`,
   `worker`, `reviewer`, `context-builder`, `researcher`, `oracle`, `delegate`)
   from `~/.pi/agent/settings.json`, mapping `scout` to `explorer` and `worker`

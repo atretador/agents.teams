@@ -71,7 +71,9 @@ type Broker struct {
 	reserved  map[string]reservation // task id -> capacity reserved for its worker, until it starts
 	paused    bool
 	providers map[string]config.ProvInfo
-	installed map[string]bool // harness -> it can start workers here
+	installed map[string]bool             // harness -> it can start workers here
+	down      map[string]*model.ModelDown // model entry -> out of the rotation after a provider error (health.go)
+	probing   map[string]bool             // model entry -> a probe is running
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -90,6 +92,7 @@ func New(o Options) (*Broker, error) {
 		changed: make(chan struct{}), subs: map[chan model.Event]struct{}{},
 		agents: map[string]*agentRT{}, tasks: map[string]*model.Task{}, approvals: map[string]*approvalRT{},
 		questions: map[string]*model.Question{}, ruleHist: map[int][]time.Time{}, reserved: map[string]reservation{},
+		down: map[string]*model.ModelDown{}, probing: map[string]bool{},
 		leases: lease.New(o.Config.LeaseResources()), ctx: ctx, cancel: cancel,
 	}
 	b.leases.OnPending = b.onLeasePending
@@ -345,6 +348,7 @@ func (b *Broker) loop() {
 
 func (b *Broker) housekeep() {
 	b.checkConfigFile()
+	b.probeDue()
 	for _, l := range b.leases.Expire() {
 		b.mu.Lock()
 		b.emit("lease.expired", l.Owner, "", "", l)

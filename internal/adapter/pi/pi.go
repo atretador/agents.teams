@@ -462,7 +462,7 @@ func (w *worker) emitTurnEnd(text, errText string, usage adapter.Usage) {
 	w.em.Emit(adapter.Event{Kind: adapter.EvUsage, Usage: usage})
 	te := adapter.Event{Kind: adapter.EvTurnEnd, Text: text}
 	if errText != "" {
-		te.IsError = true
+		te.IsError, te.Err = true, errText
 		if text == "" {
 			te.Text = errText
 		}

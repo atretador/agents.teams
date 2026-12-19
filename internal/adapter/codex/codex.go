@@ -304,7 +304,7 @@ func (w *worker) runTurn(text string) {
 	}
 	if err != nil {
 		w.em.Emit(adapter.Event{Kind: adapter.EvError, Text: "codex: start: " + err.Error()})
-		w.em.Emit(adapter.Event{Kind: adapter.EvTurnEnd, Text: err.Error(), IsError: true})
+		w.em.Emit(adapter.Event{Kind: adapter.EvTurnEnd, Text: err.Error(), IsError: true, Err: err.Error()})
 		return
 	}
 	w.mu.Lock()
@@ -331,7 +331,7 @@ func (w *worker) runTurn(text string) {
 	if !aborted {
 		switch {
 		case st.errText != "":
-			te.IsError = true
+			te.IsError, te.Err = true, st.errText
 			if te.Text == "" {
 				te.Text = st.errText
 			}
@@ -341,6 +341,7 @@ func (w *worker) runTurn(text string) {
 			if t := stderr.String(); t != "" {
 				te.Text += " (" + adapterutil.Truncate(t, 300) + ")"
 			}
+			te.Err = te.Text
 		}
 	}
 	w.em.Emit(te)

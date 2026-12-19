@@ -22,12 +22,16 @@ type fakeAdapter struct {
 	harness   string
 	mu        sync.Mutex
 	specs     []adapter.Spec
-	ask       bool // emit a harness question on the first turn
-	failStart bool // Start returns an error (the model server is down)
+	ask       bool              // emit a harness question on the first turn
+	failStart bool              // Start returns an error (the model server is down)
+	turnErr   map[string]string // model -> every turn on it ends with this error (a provider failure)
+	prompts   []string          // every message sent to its workers
 }
 
 type fakeWorker struct {
 	ev     chan adapter.Event
+	a      *fakeAdapter
+	model  string
 	mu     sync.Mutex
 	closed bool
 	ask    bool
@@ -43,7 +47,7 @@ func (a *fakeAdapter) Start(ctx context.Context, s adapter.Spec) (adapter.Worker
 	if fail {
 		return nil, fmt.Errorf("model server down")
 	}
-	w := &fakeWorker{ev: make(chan adapter.Event, 100), ask: a.ask}
+	w := &fakeWorker{ev: make(chan adapter.Event, 100), ask: a.ask, a: a, model: s.Model}
 	w.ev <- adapter.Event{Kind: adapter.EvSession, Session: "sess-" + s.AgentID}
 	return w, nil
 }
@@ -55,7 +59,17 @@ func (w *fakeWorker) Send(ctx context.Context, text string, mode adapter.Mode) e
 		return nil
 	}
 	w.turns++
+	w.a.mu.Lock()
+	w.a.prompts = append(w.a.prompts, text)
+	terr := w.a.turnErr[w.model]
+	w.a.mu.Unlock()
 	w.ev <- adapter.Event{Kind: adapter.EvTurnStart}
+	if terr != "" {
+		w.ev <- adapter.Event{Kind: adapter.EvText, Text: "editing the parser"}
+		w.ev <- adapter.Event{Kind: adapter.EvError, Text: terr}
+		w.ev <- adapter.Event{Kind: adapter.EvTurnEnd, Text: "editing the parser", IsError: true, Err: terr}
+		return nil
+	}
 	if w.ask && w.turns == 1 {
 		w.ev <- adapter.Event{Kind: adapter.EvQuestion, QuestionID: "ui-1", Text: "Allow rm?", Options: []string{"yes", "no"}}
 		return nil
@@ -897,5 +911,131 @@ func TestResumeFollowUpAndRestart(t *testing.T) {
 	b.mu.Unlock()
 	if !ok || !strings.Contains(prompt, "resumed") {
 		t.Fatalf("restart recovery: %+v prompt=%q", got, prompt)
+	}
+}
+
+func (a *fakeAdapter) setTurnErr(model, err string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.turnErr == nil {
+		a.turnErr = map[string]string{}
+	}
+	if err == "" {
+		delete(a.turnErr, model)
+	} else {
+		a.turnErr[model] = err
+	}
+}
+
+func (a *fakeAdapter) snapshot() ([]adapter.Spec, []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]adapter.Spec(nil), a.specs...), append([]string(nil), a.prompts...)
+}
+
+func TestProviderErrorFailsOverOnSameHarnessAndProbeBringsModelBack(t *testing.T) {
+	old := probeEvery
+	probeEvery = 50 * time.Millisecond
+	t.Cleanup(func() { probeEvery = old })
+	b, ads := newTestBrokerWith(t, func(c *config.Config) {
+		c.Roles["coder"] = config.Role{Description: "c", Profile: "read-only", Models: raw("opencode:cloudprov/ember", "opencode:cloudprov/deepseek")}
+	})
+	oc := ads["opencode"]
+	oc.setTurnErr("cloudprov/ember", "server_error: Upstream request failed: Endpoint is unavailable.")
+	res, err := b.Delegate("user", DelegateParams{Role: "coder", Task: "fix the parser"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "task done", func() bool { st, _ := taskState(b, res.TaskID); return st == model.TaskDone })
+	if _, out := taskState(b, res.TaskID); out != "completed" {
+		b.mu.Lock()
+		t.Fatalf("outcome = %s (%s)", out, b.tasks[res.TaskID].Note)
+	}
+	specs, prompts := oc.snapshot()
+	if len(specs) != 2 || specs[0].Model != "cloudprov/ember" || specs[1].Model != "cloudprov/deepseek" {
+		t.Fatalf("specs = %+v", specs)
+	}
+	// same harness: the new worker resumes the stopped worker's session, on the new model
+	if specs[1].ResumeSession != "sess-"+specs[0].AgentID {
+		t.Fatalf("resume = %q, want the first worker's session", specs[1].ResumeSession)
+	}
+	if !strings.Contains(prompts[1], "same session on another model") || !strings.Contains(prompts[1], "Endpoint is unavailable") {
+		t.Fatalf("failover prompt = %q", prompts[1])
+	}
+	b.mu.Lock()
+	tk := b.tasks[res.TaskID]
+	if tk.Failovers != 1 || tk.Failover == nil || tk.Failover.Kind != adapter.ProviderUnavailable {
+		b.mu.Unlock()
+		t.Fatalf("failover = %+v (%d)", tk.Failover, tk.Failovers)
+	}
+	b.mu.Unlock()
+	down := b.ModelsDown()
+	if len(down) != 1 || down[0].Kind != adapter.ProviderUnavailable {
+		t.Fatalf("down = %+v", down)
+	}
+
+	// while it is down a new task skips it; its probe fails and keeps it out
+	res2, _ := b.Delegate("user", DelegateParams{Role: "coder", Task: "second"})
+	waitFor(t, "second done", func() bool { st, _ := taskState(b, res2.TaskID); return st == model.TaskDone })
+	specs, _ = oc.snapshot()
+	if len(specs) < 3 || specs[2].Model != "cloudprov/deepseek" || specs[2].ResumeSession != "" {
+		t.Fatalf("the second task should start fresh on deepseek, skipping the model that is down: %+v", specs[2:])
+	}
+	b.probeDue()
+	waitFor(t, "a failed probe", func() bool { d := b.ModelsDown(); return len(d) == 1 && !d[0].LastProbe.IsZero() })
+	if d := b.ModelsDown()[0]; !strings.Contains(d.ProbeNote, "Endpoint is unavailable") {
+		t.Fatalf("probe note = %q", d.ProbeNote)
+	}
+	// the endpoint is back: the next probe answers and the model returns to the rotation
+	oc.setTurnErr("cloudprov/ember", "")
+	time.Sleep(60 * time.Millisecond)
+	b.probeDue()
+	waitFor(t, "model back", func() bool { return len(b.ModelsDown()) == 0 })
+	_, prompts = oc.snapshot()
+	if prompts[len(prompts)-1] != probePrompt {
+		t.Fatalf("last prompt = %q, want the probe", prompts[len(prompts)-1])
+	}
+}
+
+func TestProviderErrorHandsOffToAnotherHarness(t *testing.T) {
+	b, ads := newTestBroker(t) // explorer: pi:localprov/m, then opencode:cloudprov/m
+	ads["pi"].setTurnErr("localprov/m", `API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}`)
+	res, err := b.Delegate("user", DelegateParams{Role: "explorer", Task: "map the codebase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "task done", func() bool { st, _ := taskState(b, res.TaskID); return st == model.TaskDone })
+	if _, out := taskState(b, res.TaskID); out != "completed" {
+		t.Fatalf("outcome = %s", out)
+	}
+	specs, prompts := ads["opencode"].snapshot()
+	if len(specs) != 1 || specs[0].ResumeSession != "" {
+		t.Fatalf("opencode specs = %+v: another harness starts fresh", specs)
+	}
+	p := prompts[0]
+	for _, want := range []string{"HANDOFF", "rate_limit", "map the codebase", "editing the parser"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("handoff prompt lacks %q:\n%s", want, p)
+		}
+	}
+	if d := b.ModelsDown(); len(d) != 1 || d[0].Kind != adapter.ProviderRateLimit {
+		t.Fatalf("down = %+v", d)
+	}
+	// the user clears it by hand
+	if err := b.ModelProbe(b.ModelsDown()[0].Entry, true); err != nil || len(b.ModelsDown()) != 0 {
+		t.Fatalf("clear: %v %+v", err, b.ModelsDown())
+	}
+}
+
+func TestOtherTurnErrorsStillFailTheTask(t *testing.T) {
+	b, ads := newTestBroker(t)
+	ads["pi"].setTurnErr("localprov/m", "Location not found: /tmp/worktrees/x-t-1")
+	res, _ := b.Delegate("user", DelegateParams{Role: "explorer", Task: "x"})
+	waitFor(t, "task done", func() bool { st, _ := taskState(b, res.TaskID); return st == model.TaskDone })
+	if _, out := taskState(b, res.TaskID); out != "failed" {
+		t.Fatalf("outcome = %s, want failed", out)
+	}
+	if specs, _ := ads["opencode"].snapshot(); len(specs) != 0 || len(b.ModelsDown()) != 0 {
+		t.Fatalf("a task error must not fail over: opencode=%d down=%+v", len(specs), b.ModelsDown())
 	}
 }

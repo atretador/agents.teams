@@ -219,7 +219,7 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 	// user-only methods
 	if err := userOnly(caller); err != nil {
 		switch method {
-		case "approval.list", "approval.decide", "master.set", "pause.set", "config.get", "config.put", "config.set", "export", "managed.status", "brokers.get", "brokers.runtimes", "brokers.key.set", "brokers.test":
+		case "approval.list", "approval.decide", "master.set", "pause.set", "config.get", "config.put", "config.set", "export", "managed.status", "brokers.get", "brokers.runtimes", "brokers.key.set", "brokers.test", "models.probe":
 			return nil, err
 		}
 	}
@@ -315,6 +315,17 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 		}
 		out, err := b.BrokerTest(p.Name, p.Broker)
 		return map[string]any{"output": out}, err
+	case "models.down":
+		return map[string]any{"models_down": b.ModelsDown()}, nil
+	case "models.probe":
+		p, err := decode[struct {
+			Entry string `json:"entry"`
+			Clear bool   `json:"clear"` // back in the rotation without a probe
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, b.ModelProbe(p.Entry, p.Clear)
 	case "export":
 		p, err := decode[struct {
 			Since string   `json:"since"`
