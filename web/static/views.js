@@ -19,7 +19,7 @@ function card(t) {
   const a = agentById(t.agent_id);
   return h('div', { class: 'card' + (isFailed(t) ? ' failed' : '') + (t.state === 'working' ? ' working' : ''), tabindex: 0, role: 'button',
       onclick: () => openDrawer(t.id), onkeydown: e => { if (e.key === 'Enter') openDrawer(t.id); } },
-    h('div', { class: 'top' }, h('span', { class: 'id' }, t.id), t.role && h('span', { class: 'tag accent' }, t.role)),
+    h('div', { class: 'top' }, h('span', { class: 'id' }, t.id), t.role && h('span', { class: 'tag accent', title: t.role }, t.role)),
     h('div', { class: 't' }, t.title || '(untitled)'),
     t.state === 'done' && t.result && h('div', { class: 'res' }, t.result),
     h('div', { class: 'foot' },
@@ -43,7 +43,7 @@ export function board(root) {
       let list = byState[k], more = 0;
       if (k === 'done' && !doneAll && list.length > 20) { more = list.length - 20; list = list.slice(0, 20); }
       return h('div', { class: 'col', 'data-s': k },
-        h('h3', null, h('span', { class: 'cdot' }), label, h('span', { class: 'tag' }, byState[k].length)),
+        h('h3', null, h('span', { class: 'cdot' }), h('span', { class: 'lbl', title: label }, label), h('span', { class: 'tag' }, byState[k].length)),
         h('div', { class: 'cards' },
           list.length ? list.map(card) : h('div', { class: 'none' }, { backlog: 'No tasks waiting', queued: 'Nothing queued', pending_approval: 'No approvals pending', working: 'No one is working', needs_user: 'Nothing needs you', done: 'Nothing finished yet' }[k]),
           more > 0 && h('button', { class: 'ghost', onclick: () => { doneAll = true; changed(); } }, `Show ${more} older`),

@@ -38,6 +38,11 @@ var (
 	leases  []M
 	apprs   []M
 	nextID  = 100
+	// a model out of the rotation after a provider error, as the broker reports it
+	modelsDown = []M{{"entry": "opencode:muse-ember-1.1-free@opencode", "label": "opencode:muse-ember-1.1-free (opencode)", "kind": "unavailable",
+		"reason": "server_error: Upstream request failed: Endpoint is unavailable.", "since": time.Now().Add(-12 * time.Minute).Format(time.RFC3339),
+		"last_probe": time.Now().Add(-2 * time.Minute).Format(time.RFC3339), "probe_note": "server_error: Upstream request failed: Endpoint is unavailable.",
+		"next_probe": time.Now().Add(3 * time.Minute).Format(time.RFC3339)}}
 )
 
 func now(off time.Duration) string { return time.Now().Add(off).UTC().Format(time.RFC3339) }
@@ -140,7 +145,8 @@ func status() M {
 			ops = append(ops, p)
 		}
 	}
-	return M{"agents": agents, "tasks": open, "leases": leases, "resources": resources(), "approvals": pending(), "ops": ops, "master": master, "paused": paused}
+	return M{"agents": agents, "tasks": open, "leases": leases, "resources": resources(), "approvals": pending(), "ops": ops, "master": master, "paused": paused,
+		"models_down": modelsDown}
 }
 
 func pending() []M {
@@ -151,6 +157,28 @@ func pending() []M {
 		}
 	}
 	return out
+}
+
+// crowd adds what a busy day looks like: a dozen workers and the per-model pools the registry makes.
+func crowd() {
+	for i, m := range []string{"opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash", "", "opencode-go/deepseek-v4.1-flash",
+		"opencode-go/deepseek-v4.1-flash", "opencode-go/muse-ember-1.1-free", "opencode-go/deepseek-v4.1-flash", "local/qwen4-35b-exe"} {
+		h, st := "opencode", "working"
+		if m == "" {
+			h = "claude"
+		}
+		if i%3 == 1 {
+			st = "idle"
+		}
+		agents = append(agents, M{"id": fmt.Sprintf("%s-%d", h, 313+i), "kind": "spawned", "harness": h, "model": m, "role": "implementer-big-cloud-only",
+			"state": st, "started_at": now(-time.Duration(i+1) * 7 * time.Minute), "usage": usage(20000*(i+1), 3000, 0), "turns": 4 + i})
+	}
+	for _, n := range []string{"model:anhanga:qwen4-35b-exe", "model:anhanga:qwen4-35b-exp", "provider:anhanga", "provider:anhanga-nf", "gpu-perf"} {
+		cfg.Resources[n] = config.Resource{Kind: "counted", Total: 2}
+	}
+	tasks = append(tasks, M{"id": "t-240", "title": "SG modding gaps (sim), resumed on new model", "body": "x", "state": "working",
+		"role": "implementer-big-cloud-only", "agent_id": "opencode-318", "created_by": "user", "chain": []string{"user"}, "created_at": now(-40 * time.Minute),
+		"updated_at": now(-time.Minute), "budget": M{}})
 }
 
 func resources() []M {
@@ -176,6 +204,11 @@ func rpc(method string, p M) (any, string, string) {
 	switch method {
 	case "status":
 		return status(), "", ""
+	case "models.probe":
+		if p["clear"] == true {
+			modelsDown = []M{}
+		}
+		return M{"ok": true}, "", ""
 	case "agents.list":
 		out := []M{}
 		for _, a := range agents {
@@ -385,9 +418,13 @@ func auth(next http.HandlerFunc) http.HandlerFunc {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:7979", "listen address")
 	static := flag.String("static", "web/static", "static dir")
+	crowded := flag.Bool("crowded", false, "a busy day: many workers and resource pools, to check the layout holds")
 	flag.Parse()
-	cfgTOML, _ = config.Encode(cfg)
 	seed()
+	if *crowded {
+		crowd()
+	}
+	cfgTOML, _ = config.Encode(cfg)
 	go ticker()
 	http.HandleFunc("/rpc", auth(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

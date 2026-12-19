@@ -128,7 +128,7 @@ export async function act(method, params, okMsg) {
 export const state = {
   conn: 'connecting', authFailed: false,
   agents: [], tasks: [], approvals: [], leases: [], resources: [],
-  master: true, paused: false,
+  master: true, paused: false, modelsDown: [],
   channels: { ops: [], lobby: [] },
   config: null, toml: '',
   lastSeq: 0,
@@ -153,7 +153,7 @@ function handleErr(e) {
 }
 
 export const load = {
-  async status() { const r = await rpc('status'); state.master = r.master; state.paused = r.paused; },
+  async status() { const r = await rpc('status'); state.master = r.master; state.paused = r.paused; state.modelsDown = r.models_down || []; },
   async tasks() { state.tasks = (await rpc('task.list', { limit: 500 })).tasks || []; },
   async agents() { state.agents = (await rpc('agents.list', { all: true })).agents || []; },
   async approvals() { state.approvals = (await rpc('approval.list')).approvals || []; },
@@ -201,6 +201,8 @@ function apply(ev) {
     if (t === 'master.changed' && 'on' in (ev.data || {})) state.master = !!ev.data.on;
     if (t === 'pause.changed' && 'paused' in (ev.data || {})) state.paused = !!ev.data.paused;
     later('status', load.status); changed();
+  } else if (t.startsWith('model.')) {
+    later('status', load.status);
   } else if (t === 'question' || t === 'answer' || t === 'message') {
     later('tasks', load.tasks);
     later('agents', load.agents);
@@ -211,7 +213,8 @@ function apply(ev) {
 const EVENT_TYPES = ['agent.registered', 'agent.state', 'agent.exited', 'agent.text', 'agent.tool', 'agent.usage',
   'message', 'question', 'answer', 'task.created', 'task.updated', 'task.result', 'post',
   'approval.requested', 'approval.decided', 'policy.denied', 'lease.granted', 'lease.released',
-  'lease.expired', 'config.changed', 'master.changed', 'pause.changed'];
+  'lease.expired', 'config.changed', 'master.changed', 'pause.changed',
+  'task.failover', 'model.down', 'model.probe', 'model.up'];
 
 let es = null, backoff = 1000, hadOpen = false;
 export function connect() {
