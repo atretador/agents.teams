@@ -333,7 +333,12 @@ func (b *Broker) Questions() []model.Question {
 // ---- channels ----
 
 func (b *Broker) postLocked(channel, author, text string) *model.Post {
-	p := &model.Post{Channel: channel, Author: author, Text: text, TS: time.Now()}
+	return b.postForLocked("", channel, author, text)
+}
+
+// postForLocked posts something about one project ("" = about none in particular).
+func (b *Broker) postForLocked(project, channel, author, text string) *model.Post {
+	p := &model.Post{Channel: channel, Author: author, Project: project, Text: text, TS: time.Now()}
 	if err := b.st.AddPost(p); err != nil {
 		b.log.Printf("store post: %v", err)
 	}
@@ -359,7 +364,11 @@ func (b *Broker) Post(callerID, channel, text string) (*model.Post, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.postLocked(channel, firstNonEmpty(callerID, "user"), text), nil
+	project, err := b.needProjectLocked(callerID)
+	if err != nil {
+		return nil, err
+	}
+	return b.postForLocked(project, channel, firstNonEmpty(callerID, "user"), text), nil
 }
 
 func (b *Broker) ChannelRead(channel string, sinceID int64, limit int) ([]model.Post, error) {
@@ -454,6 +463,7 @@ func (b *Broker) Agents(all bool) []model.Agent {
 		if all || a.State != "exited" {
 			ag := a.Agent
 			ag.Listening = a.Kind == "attached" && a.State != "exited" && a.listeningLocked()
+			ag.Project = b.projectOfLocked(a)
 			out = append(out, ag)
 		}
 	}

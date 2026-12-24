@@ -139,7 +139,7 @@ func (b *Broker) agentGoneLocked(a *agentRT, note string) {
 	for _, l := range b.leases.ReleaseFor(a.ID) {
 		b.emit("lease.released", a.ID, "", "", l)
 		if !held[l.ID] { // model capacity comes and goes with every worker: not worth an #ops post
-			b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
+			b.postForLocked(l.Project, "ops", "agents.teams", fmt.Sprintf("lease %s on %s released (%s %s)", l.ID, l.Resource, a.ID, note))
 		}
 	}
 	// Every open task this agent was on ends with it: a spawned worker's task fails, an

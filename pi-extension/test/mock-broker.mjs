@@ -23,10 +23,10 @@ let pushed = false;
 const handlers = {
   register: (p) => ({ agent_id: "pi-1" }),
   unregister: () => ({}),
-  guide: () => ({ enabled: true, master: true, guidance: "Mock guidance: delegate exploration to `explorer`.",
+  guide: () => ({ enabled: true, project: { name: "mock", dir: "/mock", delegate: true, caps: { "cpu.threads": 8 }, used: { "cpu.threads": 2 }, agents: ["pi-1"] }, guidance: "Mock guidance: delegate exploration to `explorer`.",
     roles: [{ name: "explorer", description: "read-only explorer", when: "survey code", profile: "readonly", class: "cheap", models: ["pi/qwen"] }],
     can: { delegate: "allow", create_task: "allow", message: "allow", ask_user: "ask" }, leases_hint: "gpu: acquire before heavy work" }),
-  status: () => ({ master: true, paused: false,
+  status: () => ({ paused: false, projects: [{ name: "mock", dir: "/mock", delegate: true, caps: { "cpu.threads": 8 }, used: { "cpu.threads": 2 }, agents: ["pi-1"] }],
     agents: [{ id: "pi-1", kind: "attached", harness: "pi", model: "mock", state: "working" }, { id: "oc-2", kind: "spawned", harness: "opencode", model: "x", role: "explorer", state: "idle", task_id: "t-12" }],
     tasks: [{ id: "t-12", title: "Explore repo", state: "working", agent_id: "oc-2" }], leases: [], resources: [{ name: "gpu", kind: "exclusive", total: 1, used: 0, reserved: 0, holders: [] }], approvals: [], ops: [] }),
   inbox: (p) => ({ items: [], cursor: seq }),

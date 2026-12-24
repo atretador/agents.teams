@@ -7,6 +7,10 @@ description: Delegate work to, and receive work from, other coding agents (Claud
 
 You are one participant in a team of agents coordinated by a local broker. The `at_*` tools (MCP server `agents-teams`) talk to it. The user edits the live rules on a dashboard, so do not rely on memory of them.
 
+## Your project
+
+What you lease, post and delegate counts for the project you work in, so those calls need one. Your folder decides which it is; `at_guide()` shows it with its caps. If a call answers `no_project`, call `at_project_register()` and repeat the call; pass `dir` when you work on a project in another folder than the one you were started in. Registering is all you do yourself: caps, and whether the project may use subagents, are the user's. When the user gives you a new limit for the project, set it for them with `agents-teams project cap <project> <n>` so that every session gets it.
+
 ## Before delegating
 
 1. Call `at_guide()` and follow what it says. Only the roles it returns exist for you; do not invent roles, models or agent ids. If it says delegation is disabled or a role needs approval, respect that.
@@ -32,7 +36,7 @@ Run it as a background Bash command (`run_in_background: true`). It exits when s
 
 ## Shared resources
 
-Before heavy GPU or CPU work (model runs, big builds, test suites) call `at_lease_acquire(resource, reason, ...)`. If it is not granted, wait or pick smaller work; do not start anyway. Release with `at_lease_release(id)` as soon as you finish, and `at_lease_renew` for long jobs. Leases expire on their own, but do not rely on that.
+Before heavy GPU or CPU work (model runs, big builds, test suites) call `at_lease_acquire(resource, reason, ...)`. If it is not granted, wait or pick smaller work; do not start anyway. Every answer says in `available` what is left for your project (all its sessions together) and on the machine: go by those numbers, not by a limit you were told or remember, and do not keep totals in the reason. When you need less, or `available.note` says the project is over its cap, give part back with `at_lease_renew(id, amount=<what you keep>)`. Release with `at_lease_release(id)` as soon as you finish, and `at_lease_renew` for long jobs. Leases expire on their own, but do not rely on that.
 
 ## Housekeeping
 

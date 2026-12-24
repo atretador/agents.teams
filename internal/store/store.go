@@ -45,7 +45,20 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// migrate adds what databases of earlier versions lack. An earlier version can still use the result.
+func migrate(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('posts') WHERE name = 'project'`).Scan(&n); err != nil || n > 0 {
+		return err
+	}
+	_, err := db.Exec(`ALTER TABLE posts ADD COLUMN project TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -174,7 +187,7 @@ func (s *Store) All(kind string, fn func(data []byte) error) error {
 }
 
 func (s *Store) AddPost(p *model.Post) error {
-	res, err := s.db.Exec(`INSERT INTO posts(channel, author, text, ts) VALUES (?,?,?,?)`, p.Channel, p.Author, p.Text, p.TS.UnixMilli())
+	res, err := s.db.Exec(`INSERT INTO posts(channel, author, project, text, ts) VALUES (?,?,?,?,?)`, p.Channel, p.Author, p.Project, p.Text, p.TS.UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -186,7 +199,7 @@ func (s *Store) Posts(channel string, sinceID int64, limit int) ([]model.Post, e
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.Query(`SELECT * FROM (SELECT id, channel, author, text, ts FROM posts WHERE channel = ? AND id > ? ORDER BY id DESC LIMIT ?) ORDER BY id`,
+	rows, err := s.db.Query(`SELECT * FROM (SELECT id, channel, author, project, text, ts FROM posts WHERE channel = ? AND id > ? ORDER BY id DESC LIMIT ?) ORDER BY id`,
 		channel, sinceID, limit)
 	if err != nil {
 		return nil, err
@@ -196,13 +209,19 @@ func (s *Store) Posts(channel string, sinceID int64, limit int) ([]model.Post, e
 	for rows.Next() {
 		var p model.Post
 		var ts int64
-		if err := rows.Scan(&p.ID, &p.Channel, &p.Author, &p.Text, &ts); err != nil {
+		if err := rows.Scan(&p.ID, &p.Channel, &p.Author, &p.Project, &p.Text, &ts); err != nil {
 			return nil, err
 		}
 		p.TS = time.UnixMilli(ts)
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// RenameProject moves the posts of a renamed project along with it.
+func (s *Store) RenameProject(from, to string) error {
+	_, err := s.db.Exec(`UPDATE posts SET project = ? WHERE project = ?`, to, from)
+	return err
 }
 
 func (s *Store) GetMeta(key string) string {

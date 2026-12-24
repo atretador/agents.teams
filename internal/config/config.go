@@ -28,6 +28,7 @@ type Config struct {
 	Grants     map[string]Grant      `toml:"grants" json:"grants"` // caller pattern -> grant
 	Guidance   Guidance              `toml:"guidance" json:"guidance"`
 	Resources  map[string]Resource   `toml:"resources" json:"resources"`
+	Projects   map[string]Project    `toml:"projects" json:"projects"` // project registry, keyed by name
 	Retention  Retention             `toml:"retention" json:"retention"`
 	Notify     Notify                `toml:"notify" json:"notify"`
 	Workers    Workers               `toml:"workers" json:"workers"`
@@ -68,7 +69,9 @@ type Server struct {
 }
 
 type Policy struct {
-	Master     bool   `toml:"master" json:"master"`
+	// NewProjectsDelegate is the delegation switch a project starts with; the user changes it per project.
+	NewProjectsDelegate bool `toml:"new_projects_delegate" json:"new_projects_delegate"`
+
 	AskTimeout string `toml:"ask_timeout" json:"ask_timeout"`
 	MaxDepth   int    `toml:"max_depth" json:"max_depth"`
 	MaxHops    int    `toml:"max_hops" json:"max_hops"`
@@ -180,7 +183,7 @@ func Default() *Config {
 	c := &Config{
 		Server: Server{Listen: "127.0.0.1:7878"},
 		Policy: Policy{
-			Master: true, AskTimeout: "5m", MaxDepth: 3, MaxHops: 6,
+			NewProjectsDelegate: true, AskTimeout: "5m", MaxDepth: 3, MaxHops: 6,
 			Rules: []Rule{
 				{From: "*", Profile: "full", Action: "deny", Note: "full access is never granted by default"},
 				{From: "user", Action: "allow", Note: "the human may do anything"},
@@ -254,6 +257,7 @@ func Default() *Config {
 			"cpu.threads": {Kind: "counted", Total: runtime.NumCPU(), Unit: "threads"},
 			"gpu":         {Kind: "exclusive", Total: 1, Note: "whole-GPU jobs (image/3D generation, training)"},
 		},
+		Projects:  map[string]Project{},
 		Retention: Retention{Audit: "forever", Transcripts: "30d"},
 		Notify:    Notify{Desktop: true, AgentsAway: "never"},
 		Workers:   Workers{IdleTimeout: "15m"},
@@ -302,10 +306,12 @@ func Load() (*Config, string, error) {
 // Parse decodes TOML on top of zero values and validates it.
 func Parse(s string) (*Config, error) {
 	c := &Config{}
-	if _, err := toml.Decode(s, c); err != nil {
+	md, err := toml.Decode(s, c)
+	if err != nil {
 		return nil, err
 	}
 	c.fill()
+	c.fillProjects(s, md)
 	return c, c.Validate()
 }
 
@@ -363,6 +369,9 @@ func (c *Config) fill() {
 	}
 	if c.Resources == nil {
 		c.Resources = map[string]Resource{}
+	}
+	if c.Projects == nil {
+		c.Projects = map[string]Project{}
 	}
 	if c.Retention.Audit == "" {
 		c.Retention.Audit = "forever"
@@ -443,6 +452,9 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("resources.%s: kind must be counted, exclusive or switched", name)
 		}
+	}
+	if err := c.validateProjects(); err != nil {
+		return err
 	}
 	for _, v := range []string{c.Retention.Audit, c.Retention.Transcripts} {
 		if _, err := ParseRetention(v); err != nil {

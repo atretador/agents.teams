@@ -114,11 +114,22 @@ const TOOLS: ToolSpec[] = [
 		parameters: Type.Object({}),
 	},
 	{
+		name: "at_project_register",
+		label: "Register project",
+		method: "project.register",
+		description:
+			"agents.teams: register the project you work in. You need one to lease, post or delegate; a call that answers no_project tells you so. Without arguments it registers the repository you were started in, under its folder's name. Pass `dir` when you work on a project in another folder than that. If the folder is registered already, nothing changes. New projects have no caps; only the user sets those, and whether the project may use subagents.",
+		parameters: Type.Object({
+			dir: OS("Absolute folder of the project (default: yours)."),
+			name: OS("Name for it (default: the folder's name)."),
+		}),
+	},
+	{
 		name: "at_status",
 		label: "Teams status",
 		method: "status",
 		description:
-			"agents.teams: snapshot of agents (with your own id), open tasks, leases, resources, pending approvals, recent ops posts, and whether master/pause are on.",
+			"agents.teams: snapshot of agents (with your own id), projects with their caps and what they lease, open tasks, leases, resources, pending approvals, recent ops posts, and whether all workers are paused.",
 		parameters: Type.Object({}),
 	},
 	{
@@ -251,7 +262,7 @@ const TOOLS: ToolSpec[] = [
 		label: "Acquire lease",
 		method: "lease.acquire",
 		description:
-			"agents.teams: acquire a lease on a shared resource (e.g. gpu, cpu threads) BEFORE heavy work. Returns {granted, lease?, holders?}. Counted resources may be granted partially (>= min). Release it with at_lease_release when done; renew with at_lease_renew for long jobs.",
+			"agents.teams: acquire a lease on a shared resource (e.g. gpu, cpu threads) BEFORE heavy work. Returns {granted, lease?, reason?, holders?, available?}. `available` says what is left: `project` counts all sessions of your project together against the cap the user set, `machine` is everybody. Go by those numbers, not by a limit you were told earlier. Counted resources may be granted partially (>= min). Release it with at_lease_release when done; renew with at_lease_renew for long jobs.",
 		parameters: Type.Object({
 			resource: S("Resource name from at_guide / at_status."),
 			reason: S("Why you need it (shown to the user)."),
@@ -267,8 +278,13 @@ const TOOLS: ToolSpec[] = [
 		name: "at_lease_renew",
 		label: "Renew lease",
 		method: "lease.renew",
-		description: "agents.teams: extend a lease you hold before it expires.",
-		parameters: Type.Object({ id: S("Lease id."), ttl_s: ON("New ttl in seconds.") }),
+		description:
+			"agents.teams: extend a lease you hold before it expires, or give part of it back: with `amount` you keep only that much, which is what to do when you need less now or when your project is over its cap (`available.note` says so).",
+		parameters: Type.Object({
+			id: S("Lease id."),
+			ttl_s: ON("New ttl in seconds from now (default 900; with amount: unchanged unless given)."),
+			amount: ON("Keep only this much of it."),
+		}),
 	},
 	{
 		name: "at_lease_release",
@@ -281,7 +297,7 @@ const TOOLS: ToolSpec[] = [
 		name: "at_lease_status",
 		label: "Lease status",
 		method: "lease.status",
-		description: "agents.teams: list resources and current lease holders.",
+		description: "agents.teams: list resources, current lease holders, and each project's caps and use.",
 		parameters: Type.Object({}),
 	},
 	{
@@ -340,8 +356,15 @@ function isUrgent(ev: any): boolean {
 
 function formatStatus(st: any, me?: string): string {
 	const L: string[] = [];
-	L.push(`agents.teams  you=${me ?? "?"}  master=${st.master ? "on" : "off"}${st.paused ? "  PAUSED" : ""}`);
+	L.push(`agents.teams  you=${me ?? "?"}${st.paused ? "  ALL WORKERS PAUSED" : ""}`);
 	const agents: any[] = st.agents ?? [];
+	const projects: any[] = st.projects ?? [];
+	L.push("", `Projects (${projects.length})`);
+	for (const p of projects) {
+		const res = [...new Set([...Object.keys(p.caps ?? {}), ...Object.keys(p.used ?? {})])].sort();
+		const use = res.map((r) => `${r} ${p.used?.[r] ?? 0}${p.caps?.[r] ? "/" + p.caps[r] : ""}`).join(", ");
+		L.push(`  ${p.name}${p.agents?.includes(me) ? " (yours)" : ""}  ${use || "nothing leased"}  subagents ${p.delegate ? "on" : "off"}  ${p.dir}`);
+	}
 	L.push("", `Agents (${agents.length})`);
 	for (const a of agents)
 		L.push(`  ${a.id}${a.id === me ? " (you)" : ""}  ${a.harness ?? ""}${a.model ? "/" + a.model : ""}  ${a.kind ?? ""}  ${a.state ?? ""}${a.role ? "  role=" + a.role : ""}${a.task_id ? "  task=" + a.task_id : ""}`);

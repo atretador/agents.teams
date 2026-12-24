@@ -13,18 +13,21 @@ type Usage struct {
 }
 
 type Agent struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"` // attached | spawned
-	Harness   string    `json:"harness"`
-	Model     string    `json:"model"`
-	Class     string    `json:"class,omitempty"`
-	Role      string    `json:"role,omitempty"`
-	Cwd       string    `json:"cwd"`
-	Pid       int       `json:"pid,omitempty"`
-	State     string    `json:"state"` // idle | working | waiting_user | waiting_peer | queued | exited
-	TaskID    string    `json:"task_id,omitempty"`
-	Parent    string    `json:"parent,omitempty"`
-	Name      string    `json:"name,omitempty"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // attached | spawned
+	Harness string `json:"harness"`
+	Model   string `json:"model"`
+	Class   string `json:"class,omitempty"`
+	Role    string `json:"role,omitempty"`
+	Cwd     string `json:"cwd"`
+	Pid     int    `json:"pid,omitempty"`
+	State   string `json:"state"` // idle | working | waiting_user | waiting_peer | queued | exited
+	TaskID  string `json:"task_id,omitempty"`
+	Parent  string `json:"parent,omitempty"`
+	Name    string `json:"name,omitempty"`
+	// Project is the registered project the agent works in. Stored, it is only the one it named itself
+	// because its folder is in none; Agents() fills in the project its folder is in.
+	Project   string    `json:"project,omitempty"`
 	Session   string    `json:"session,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 	ExitedAt  time.Time `json:"exited_at,omitempty"`
@@ -61,6 +64,7 @@ type Task struct {
 	AgentID    string    `json:"agent_id,omitempty"`
 	CreatedBy  string    `json:"created_by"`
 	ProjectDir string    `json:"project_dir,omitempty"`
+	Project    string    `json:"project,omitempty"` // the registered project ProjectDir is in; filled in when listed, not stored
 	Worktree   string    `json:"worktree,omitempty"`
 	Branch     string    `json:"branch,omitempty"`
 	Chain      []string  `json:"chain"`
@@ -124,6 +128,7 @@ type Post struct {
 	ID      int64     `json:"id"`
 	Channel string    `json:"channel"`
 	Author  string    `json:"author"`
+	Project string    `json:"project,omitempty"` // the project it is about; empty = everybody's
 	Text    string    `json:"text"`
 	TS      time.Time `json:"ts"`
 }
@@ -143,9 +148,11 @@ type Lease struct {
 	Resource   string    `json:"resource"`
 	Amount     int       `json:"amount"`
 	Exclusive  bool      `json:"exclusive"`
-	Owner      string    `json:"owner"`            // who asked for it: the agent (or user) that requested the work
-	Worker     string    `json:"worker,omitempty"` // the subagent doing that work, as a note; the lease ends with it
-	Task       string    `json:"task,omitempty"`   // the task the lease was taken for
+	Owner      string    `json:"owner"`             // who asked for it: the agent (or user) that requested the work
+	Worker     string    `json:"worker,omitempty"`  // the subagent doing that work, as a note; the lease ends with it
+	Task       string    `json:"task,omitempty"`    // the task the lease was taken for
+	Project    string    `json:"project,omitempty"` // whose cap it counts against; empty for Auto leases and the user's own
+	Auto       bool      `json:"auto,omitempty"`    // taken by the broker for a model's capacity: counts for the machine, for no project
 	Reason     string    `json:"reason"`
 	Share      string    `json:"share,omitempty"` // leases with the same share on a resource hold one amount between them (the largest)
 	Key        string    `json:"key,omitempty"`   // switched resources: the model this lease uses
@@ -175,6 +182,45 @@ type Resource struct {
 	Key      string         `json:"key,omitempty"` // switched: the model being served now (empty = idle)
 	Holders  []Lease        `json:"holders"`
 	Pending  []PendingLease `json:"pending,omitempty"` // exclusive requests waiting; new work waits behind them
+}
+
+// Available is what is left of a counted resource. Free is what the asking agent could lease now: the
+// smaller of what its project and the machine have left.
+type Available struct {
+	Free    int          `json:"free"`
+	Project *ProjectRoom `json:"project,omitempty"`
+	Machine MachineRoom  `json:"machine"`
+	Note    string       `json:"note,omitempty"` // what to do when the project holds more than its cap
+}
+
+type ProjectRoom struct {
+	Name string `json:"name"`
+	Cap  int    `json:"cap,omitempty"` // for all its sessions and workers together; absent = none
+	Used int    `json:"used"`
+	Free int    `json:"free"`
+}
+
+type MachineRoom struct {
+	Total int `json:"total"` // without what is reserved for the user
+	Used  int `json:"used"`
+	Free  int `json:"free"`
+}
+
+// Project is a registered project and what is going on in it.
+type Project struct {
+	Name     string         `json:"name"`
+	Dir      string         `json:"dir"`
+	Delegate bool           `json:"delegate"`       // its sessions and workers may use subagents
+	Caps     map[string]int `json:"caps,omitempty"` // resource -> the most its agents may lease together; not listed = no cap
+	Used     map[string]int `json:"used,omitempty"` // resource -> what they lease now
+	Agents   []string       `json:"agents"`         // live sessions and workers in it
+}
+
+// Unregistered is a folder agents work in that is in no registered project.
+type Unregistered struct {
+	Dir      string   `json:"dir"`
+	Agents   []string `json:"agents"`
+	TooBroad string   `json:"too_broad,omitempty"` // why its agents cannot register it: they name a project's folder instead
 }
 
 type Approval struct {
@@ -220,8 +266,8 @@ type GuideRole struct {
 
 type Guide struct {
 	AgentID    string            `json:"agent_id"`
-	Enabled    bool              `json:"enabled"`
-	Master     bool              `json:"master"`
+	Project    *Project          `json:"project,omitempty"` // the caller's project; absent = it has to register one first
+	Enabled    bool              `json:"enabled"`           // the caller may delegate: its project's switch
 	Paused     bool              `json:"paused"`
 	Guidance   string            `json:"guidance"`
 	Roles      []GuideRole       `json:"roles"`

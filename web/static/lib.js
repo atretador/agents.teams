@@ -27,6 +27,7 @@ const ICONS = {
   approvals: '<path d="M8 2 3 4v4c0 3 2.2 5 5 6 2.8-1 5-3 5-6V4L8 2Z"/><path d="m5.8 8 1.6 1.6L10.4 6.6"/>',
   channels: '<path d="M6 2.5 4.8 13.5M11.2 2.5 10 13.5M3 6h10.5M2.5 10H13"/>',
   leases: '<path d="M2.5 11a5.5 5.5 0 1 1 11 0"/><path d="m8 11 2.6-3.6"/>',
+  projects: '<path d="M2.5 12.5v-9h3.8l1.5 1.8h5.7v7.2Z"/>',
   settings: '<path d="M3 4.5h6M12 4.5h1M3 11.5h1M7 11.5h6"/><circle cx="10.5" cy="4.5" r="1.5"/><circle cx="5.5" cy="11.5" r="1.5"/>',
   close: '<path d="m4 4 8 8M12 4l-8 8"/>',
   plus: '<path d="M8 3v10M3 8h10"/>',
@@ -127,8 +128,8 @@ export async function act(method, params, okMsg) {
 
 export const state = {
   conn: 'connecting', authFailed: false,
-  agents: [], tasks: [], approvals: [], leases: [], resources: [],
-  master: true, paused: false, modelsDown: [],
+  agents: [], tasks: [], approvals: [], leases: [], resources: [], projects: [], unregistered: [],
+  paused: false, modelsDown: [],
   channels: { ops: [], lobby: [] },
   config: null, toml: '',
   lastSeq: 0,
@@ -153,18 +154,19 @@ function handleErr(e) {
 }
 
 export const load = {
-  async status() { const r = await rpc('status'); state.master = r.master; state.paused = r.paused; state.modelsDown = r.models_down || []; },
+  async status() { const r = await rpc('status'); state.paused = r.paused; state.modelsDown = r.models_down || []; },
   async tasks() { state.tasks = (await rpc('task.list', { limit: 500 })).tasks || []; },
   async agents() { state.agents = (await rpc('agents.list', { all: true })).agents || []; },
   async approvals() { state.approvals = (await rpc('approval.list')).approvals || []; },
   async leases() { const r = await rpc('lease.status'); state.leases = r.leases || []; state.resources = r.resources || []; },
+  async projects() { const r = await rpc('project.list'); state.projects = r.projects || []; state.unregistered = r.unregistered || []; },
   async channel(c) { state.channels[c] = (await rpc('channel.read', { channel: c, limit: 200 })).posts || []; },
   async config() { const r = await rpc('config.get'); state.config = r.config; state.toml = r.toml || ''; },
 };
 
 export async function loadAll() {
   try {
-    await Promise.all([load.status(), load.tasks(), load.agents(), load.approvals(), load.leases(),
+    await Promise.all([load.status(), load.tasks(), load.agents(), load.approvals(), load.leases(), load.projects(),
       load.channel('ops'), load.channel('lobby'), load.config()]);
     state.authFailed = false;
   } catch (e) { handleErr(e); if (e.code !== 'unauthorized') state.conn = 'error'; }
@@ -180,6 +182,7 @@ function apply(ev) {
       if (a) a.usage = ev.data.usage;
     }
     if (t !== 'agent.text' && t !== 'agent.tool') later('agents', load.agents);
+    if (t === 'agent.registered' || t === 'agent.exited' || t === 'agent.project') later('projects', load.projects);
     if (t === 'agent.usage') changed();
   } else if (t.startsWith('task.')) {
     later('tasks', load.tasks);
@@ -194,12 +197,11 @@ function apply(ev) {
   } else if (t.startsWith('approval.')) {
     later('approvals', load.approvals); later('tasks', load.tasks);
   } else if (t.startsWith('lease.')) {
-    later('leases', load.leases);
+    later('leases', load.leases); later('projects', load.projects);
   } else if (t === 'config.changed') {
-    later('config', load.config);
-  } else if (t === 'master.changed' || t === 'pause.changed') {
-    if (t === 'master.changed' && 'on' in (ev.data || {})) state.master = !!ev.data.on;
-    if (t === 'pause.changed' && 'paused' in (ev.data || {})) state.paused = !!ev.data.paused;
+    later('config', load.config); later('projects', load.projects);
+  } else if (t === 'pause.changed') {
+    if ('paused' in (ev.data || {})) state.paused = !!ev.data.paused;
     later('status', load.status); changed();
   } else if (t.startsWith('model.')) {
     later('status', load.status);
@@ -210,10 +212,10 @@ function apply(ev) {
   eventListeners.forEach(f => f(ev));
 }
 
-const EVENT_TYPES = ['agent.registered', 'agent.state', 'agent.exited', 'agent.text', 'agent.tool', 'agent.usage',
+const EVENT_TYPES = ['agent.registered', 'agent.state', 'agent.exited', 'agent.project', 'agent.text', 'agent.tool', 'agent.usage',
   'message', 'question', 'answer', 'task.created', 'task.updated', 'task.result', 'post',
   'approval.requested', 'approval.decided', 'policy.denied', 'lease.granted', 'lease.released',
-  'lease.expired', 'config.changed', 'master.changed', 'pause.changed',
+  'lease.expired', 'lease.resized', 'config.changed', 'pause.changed',
   'task.failover', 'model.down', 'model.probe', 'model.up'];
 
 let es = null, backoff = 1000, hadOpen = false;

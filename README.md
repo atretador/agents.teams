@@ -31,7 +31,7 @@ CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/a
   - Role grants decide which roles each caller sees at all.
   - Policy rules decide allow, ask or deny per caller, model class (local /
     cloud / claude) and verb.
-  - There is a master off switch.
+  - Each project has its own switch for using subagents.
   - Requests that need approval pop a desktop notification with Allow / Block /
     Always allow buttons.
 - **Resource budgets:** before heavy work (a build, a test run, a local model)
@@ -39,6 +39,9 @@ CLI and a web dashboard. Sibling of [agents.away](https://github.com/atretador/a
   full it waits or takes less, so ten sessions no longer start ten test suites
   and OOM the host ([Leases](#leases-budgeting-the-machine)). A whole-GPU lease
   holds back local-model workers until it is released.
+- **Projects:** give each project its share of the machine, say 24 threads for one
+  and 8 for another. The broker adds up what all sessions of a project hold, and
+  every lease answer says what is left ([Projects](#projects-who-gets-how-much)).
 - **Dashboard:** a kanban board where each card is a task with its own thread.
   It also shows live transcripts, `#ops`, the lease bars, approvals and all
   settings.
@@ -47,9 +50,9 @@ Design: [docs/DESIGN.md](docs/DESIGN.md). Wire protocol: [docs/API.md](docs/API.
 
 ![The dashboard board: one card per delegated task, grouped by state, with live agents and lease bars in the header](docs/screenshots/board.png)
 
-| Task drawer | Leases | Settings: role grants |
-|---|---|---|
-| [![A task card opened: state, agent, token use, message box, thread and live transcript](docs/screenshots/task.png)](docs/screenshots/task.png) | [![Shared resources and the leases held on them](docs/screenshots/leases.png)](docs/screenshots/leases.png) | [![Choosing which roles each caller can delegate to](docs/screenshots/settings.png)](docs/screenshots/settings.png) |
+| Projects | Task drawer | Leases | Settings: role grants |
+|---|---|---|---|
+| [![Each project with what its agents lease against its caps, and its switch for using subagents](docs/screenshots/projects.png)](docs/screenshots/projects.png) | [![A task card opened: state, agent, token use, message box, thread and live transcript](docs/screenshots/task.png)](docs/screenshots/task.png) | [![Shared resources and the leases held on them](docs/screenshots/leases.png)](docs/screenshots/leases.png) | [![Choosing which roles each caller can delegate to](docs/screenshots/settings.png)](docs/screenshots/settings.png) |
 
 *Screenshots use the mock data from `web/devserver`.*
 
@@ -153,6 +156,7 @@ releases it:
 agents-teams lease acquire ram --amount 6 --wait 120 "dotnet test, ~6 GiB"
 agents-teams lease acquire cpu.threads --amount 8 --min 4 "full build"
 systemd-run --user --scope -p CPUQuota=800% -p MemoryMax=6G -- dotnet test -m:8
+agents-teams lease renew <lease id> --amount 4   # give part of it back, keep the rest
 agents-teams lease release <lease id>   # the id comes from acquire / lease status
 ```
 
@@ -168,6 +172,8 @@ Agents use the same calls as MCP tools (`at_lease_acquire`, `at_lease_renew`,
   `cpu.threads` leaves agents 50 GiB and 32 threads, and your desktop the rest.
 - **They clean up:** a lease expires after its TTL unless renewed and is released
   when its owner exits, so a crashed session does not hold RAM forever.
+- **They survive a broker restart:** what running sessions hold is saved, so an
+  upgrade does not make the machine look empty.
 - **Local models are leased for you:** put `uses = { "ram" = 20, "gpu.vram" = 14 }`
   on a model and every busy worker on it holds that automatically; a model with
   no room is skipped for the role's next model, or the delegation is told `busy`.
@@ -199,6 +205,51 @@ stops a process that ignores it. Wrap heavy commands in
 for a hard cap. Leases coordinate agents that follow the rules; they are not a
 sandbox.
 
+## Projects: who gets how much
+
+Several sessions often work on the same project, and the limit you have in mind is
+for the project: "the game may use 24 threads, the website 8". Give each project a
+cap and the broker keeps the total:
+
+```sh
+agents-teams project add ~/src/game        # or let the first session register it
+agents-teams project cap game 24           # cpu.threads, for all its sessions together
+agents-teams project cap game 32 --resource ram
+agents-teams on game                       # its sessions may use subagents (off: they may not)
+agents-teams projects                      # caps, what is leased, who works where
+```
+
+The same is on the dashboard's Projects page, and in `config.toml`:
+
+```toml
+[projects.game]
+dir = "/home/you/src/game"
+delegate = true                  # may its sessions use subagents
+caps = { "cpu.threads" = 24 }    # leave a resource out = limited by the machine only
+
+[policy]
+new_projects_delegate = true     # what a newly registered project starts with (was: master)
+```
+
+- **Agents need a project** to lease, post or delegate. A session belongs to the
+  project its folder is in; subfolders and the repository's git worktrees count too,
+  and a worker belongs to its task's project. In a folder nobody registered yet the
+  call answers `no_project` and the session registers it with `at_project_register`
+  (or `agents-teams project add --agent <id>`). It starts without caps. Caps, the
+  subagents switch and removing a project are yours. You need no project yourself.
+  Registering writes `config.toml`, like every change on the dashboard does; comments
+  in it are not kept.
+- **Every lease answer carries the numbers:** `available.project` is the cap, what
+  all its sessions hold and what is left; `available.machine` is the same for
+  everybody. Nobody has to keep the total by hand.
+- **Changing a cap** posts one line to `#ops`. Sessions are not interrupted: they see
+  the new cap in their next lease answer, and a request that is waiting goes through
+  as soon as a raised cap has room. After lowering one, nothing is taken away. Nothing
+  new is granted while the project is over, and each session is told how much it is
+  over when it renews. `agents-teams poke` reaches a session at once if it cannot wait.
+- **Local models** count for the machine, not for the project: what a model or
+  provider `uses` is one engine that everybody shares.
+
 ## How each harness takes part
 
 | Harness | Calls the broker (client) | Runs as a worker | Gets pushed messages when attached |
@@ -218,7 +269,8 @@ agents-teams status | agents | tasks | task <id> | transcript <agent>
 agents-teams delegate --role explorer "…"         # as the user
 agents-teams send <agent> [--mode steer] "…"      # message or steer a worker
 agents-teams approvals | approve|block|always <id>
-agents-teams off | on | pause | resume
+agents-teams projects | project add|cap|rename|rm | on <project> | off <project>
+agents-teams pause | resume                       # all workers, everywhere
 agents-teams lease acquire cpu.threads --amount 8 "dotnet test" | lease status
 agents-teams config get | set limits.class.local 2 | edit
 agents-teams export --since 2026-11-01T00:00:00Z > audit.jsonl
@@ -233,6 +285,7 @@ agents-teams export --since 2026-11-01T00:00:00Z > audit.jsonl
 - Workers may not start more local-model work; it becomes a backlog card
   instead.
 - `full` access is always denied.
+- New projects may use subagents and have no caps.
 - Limits: 1 local worker at a time (local servers usually share one GPU), 4
   cloud, 2 Claude.
 

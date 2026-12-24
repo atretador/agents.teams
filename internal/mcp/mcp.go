@@ -47,9 +47,11 @@ func strs(desc string) map[string]any {
 }
 
 var tools = []tool{
-	{Name: "at_guide", method: "guide", Description: "agents.teams: what you may delegate right now. Returns your agent id, the roles granted to you (with when-to-use text, whether each is allowed, needs the user's approval, or is denied, and whether it has capacity right now: available / busy_reason), live guidance from the user, and how to wait for results. Call this before delegating; only the roles it lists exist for you.",
+	{Name: "at_guide", method: "guide", Description: "agents.teams: what you may delegate right now. Returns your agent id, your project with its caps and whether it may use subagents, the roles granted to you (with when-to-use text, whether each is allowed, needs the user's approval, or is denied, and whether it has capacity right now: available / busy_reason), live guidance from the user, and how to wait for results. Call this before delegating; only the roles it lists exist for you.",
 		InputSchema: obj(map[string]any{})},
-	{Name: "at_status", method: "status", Description: "agents.teams: live agents, open tasks, resource leases (GPU/CPU), pending approvals and questions, and the latest #ops posts.",
+	{Name: "at_project_register", method: "project.register", Description: "agents.teams: register the project you work in. You need one to lease, post or delegate; a call that answers no_project tells you so. Without arguments it registers the repository you were started in, under its folder's name. Pass `dir` when you work on a project in another folder than that. If the folder is registered already, nothing changes. New projects have no caps; only the user sets those, and whether the project may use subagents.",
+		InputSchema: obj(map[string]any{"dir": str("Absolute folder of the project (default: yours)"), "name": str("Name for it (default: the folder's name)")})},
+	{Name: "at_status", method: "status", Description: "agents.teams: live agents, projects with their caps and what they lease, open tasks, resource leases (GPU/CPU), pending approvals and questions, and the latest #ops posts.",
 		InputSchema: obj(map[string]any{})},
 	{Name: "at_delegate", method: "delegate", Description: "agents.teams: hand a task to a worker. Give `role` (one of your granted roles from at_guide) to start a new worker, or `to` (a live agent id) to assign it to an existing agent. Returns task_id and state: running (started), queued (waits for capacity), pending_approval (the user must approve), backlog (denied but kept as a card), busy (no model for the role has capacity right now: nothing was created; do the work yourself or try later) or denied (with reason). The result arrives in your inbox as a task.result event.",
 		InputSchema: obj(map[string]any{"role": str("Role name from at_guide"), "to": str("Live agent id (instead of role)"),
@@ -79,14 +81,14 @@ var tools = []tool{
 		InputSchema: obj(map[string]any{"id": str("Task id")}, "id")},
 	{Name: "at_post", method: "post", Description: "agents.teams: post to a channel: \"ops\" (status other sessions should know, e.g. 'starting a 20 min build on project X'), \"lobby\", or \"task:<id>\".",
 		InputSchema: obj(map[string]any{"channel": str("ops | lobby | task:<id>"), "text": str("Text")}, "channel", "text")},
-	{Name: "at_lease_acquire", method: "lease.acquire", maxWait: 90, Description: "agents.teams: lease a shared resource before heavy work, e.g. resource=\"cpu.threads\" amount=8 (may be partially granted down to `min`; use the granted amount), or an exclusive GPU resource. Returns granted=false with the current holders if it is busy; wait_s blocks up to 90 s. An exclusive request that has to wait is marked pending: new delegations on that resource pause and the agents whose work holds it are told to finish up and not delegate more.",
+	{Name: "at_lease_acquire", method: "lease.acquire", maxWait: 90, Description: "agents.teams: lease a shared resource before heavy work, e.g. resource=\"cpu.threads\" amount=8 (may be partially granted down to `min`; use the granted amount), or an exclusive GPU resource. Every answer says what is left in `available`: `project` counts all sessions of your project together against the cap the user set, `machine` is everybody. Go by those numbers, not by a limit you were told earlier. Returns granted=false with the reason and the holders in the way if there is no room; wait_s blocks up to 90 s. An exclusive request that has to wait is marked pending: new delegations on that resource pause and the agents whose work holds it are told to finish up and not delegate more.",
 		InputSchema: obj(map[string]any{"resource": str("Resource name (see at_lease_status)"), "amount": num("Amount for counted resources"), "min": num("Lowest acceptable amount"),
 			"exclusive": boo("Whole resource"), "reason": str("What it is for (shown to everyone)"), "ttl_s": num("Lease time, default 900; renew for longer"), "wait_s": num("Seconds to wait if busy, max 90")}, "resource", "reason")},
-	{Name: "at_lease_renew", method: "lease.renew", Description: "agents.teams: extend a lease you hold.",
-		InputSchema: obj(map[string]any{"id": str("Lease id"), "ttl_s": num("New time to live")}, "id")},
+	{Name: "at_lease_renew", method: "lease.renew", Description: "agents.teams: extend a lease you hold, or give part of it back: with `amount` you keep only that much, which is what to do when you need less now or when your project is over its cap (`available.note` says so).",
+		InputSchema: obj(map[string]any{"id": str("Lease id"), "ttl_s": num("New time to live from now, default 900; with amount: unchanged unless given"), "amount": num("Keep only this much of it")}, "id")},
 	{Name: "at_lease_release", method: "lease.release", Description: "agents.teams: release a lease as soon as the heavy work is done.",
 		InputSchema: obj(map[string]any{"id": str("Lease id")}, "id")},
-	{Name: "at_lease_status", method: "lease.status", Description: "agents.teams: resources (GPU, VRAM, CPU threads) with totals, use and holders.",
+	{Name: "at_lease_status", method: "lease.status", Description: "agents.teams: resources (GPU, VRAM, CPU threads) with totals, use and holders, and each project's caps and use.",
 		InputSchema: obj(map[string]any{})},
 	{Name: "at_abort", method: "abort", Description: "agents.teams: stop the current turn of a worker you started.",
 		InputSchema: obj(map[string]any{"id": str("Agent id")}, "id")},
@@ -268,7 +270,8 @@ func Run(ctx context.Context, socket string, r io.Reader, w io.Writer) error {
 				"serverInfo":      map[string]any{"name": "agents-teams", "version": "0.1.0"},
 				"instructions": "agents.teams lets you delegate to other agents (pi, opencode, Codex, Claude) and coordinate shared GPU/CPU. " +
 					"Call at_guide before delegating and follow it: only the roles it returns exist for you. " +
-					"Lease resources (at_lease_acquire) before heavy GPU/CPU work and release them after.",
+					"Lease resources (at_lease_acquire) before heavy GPU/CPU work and release them after; the answer says what your project may still take. " +
+					"Leasing, posting and delegating need a registered project: if a call answers no_project, call at_project_register and repeat it.",
 			})
 		case "tools/list":
 			s.reply(msg.ID, map[string]any{"tools": tools})

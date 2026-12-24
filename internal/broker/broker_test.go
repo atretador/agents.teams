@@ -114,6 +114,7 @@ func newTestBrokerWith(t *testing.T, mod func(*config.Config)) (*Broker, map[str
 	cfg.Classes = map[string]string{"localprov": "local", "cloudprov": "cloud"}
 	cfg.Roles["explorer"] = config.Role{Description: "x", Profile: "read-only", Models: raw("pi:localprov/m", "opencode:cloudprov/m")}
 	cfg.Roles["implementer"] = config.Role{Description: "y", Profile: "read-only", Models: raw("claude:haiku")}
+	cfg.Projects["proj"] = config.Project{Dir: "/proj", Delegate: true}
 	if mod != nil {
 		mod(cfg)
 	}
@@ -248,25 +249,26 @@ func TestWorkerLimitsAndGuards(t *testing.T) {
 	}
 	// a spawned worker delegating to a local model gets a backlog card; to cloud it runs
 	b.mu.Lock()
-	b.agents["pi-99"] = &agentRT{Agent: model.Agent{ID: "pi-99", Kind: "spawned", Harness: "pi", State: "idle"}}
+	b.agents["pi-99"] = &agentRT{Agent: model.Agent{ID: "pi-99", Kind: "spawned", Harness: "pi", State: "idle", Cwd: "/proj"}}
 	b.cfg.Roles["explorer"] = config.Role{Profile: "read-only", Models: raw("pi:localprov/m")}
 	b.mu.Unlock()
 	res, _ = b.Delegate("pi-99", DelegateParams{Role: "explorer", Task: "more local work"})
 	if res.State != "backlog" {
 		t.Fatalf("worker→local should become backlog: %+v", res)
 	}
-	// master off: agents can't delegate, guide says so
-	if err := b.SetMaster(false); err != nil {
+	// the project's switch off: its agents can't delegate, guide says so
+	off, on := false, true
+	if _, err := b.ProjectSet(ProjectSetParams{Name: "proj", Delegate: &off}); err != nil {
 		t.Fatal(err)
 	}
 	res, _ = b.Delegate(me, DelegateParams{Role: "explorer", Task: "x"})
-	if res.State != "denied" {
-		t.Fatalf("master off: %+v", res)
+	if res.State != "denied" || !strings.Contains(res.Reason, "project proj") {
+		t.Fatalf("project switched off: %+v", res)
 	}
-	if g, _ := b.Guide(me); g.Enabled || len(g.Roles) != 0 {
-		t.Fatalf("guide with master off: %+v", g)
+	if g, _ := b.Guide(me); g.Enabled || len(g.Roles) != 0 || !strings.Contains(g.Guidance, "OFF for project proj") {
+		t.Fatalf("guide with the project switched off: %+v", g)
 	}
-	b.SetMaster(true)
+	b.ProjectSet(ProjectSetParams{Name: "proj", Delegate: &on})
 	// hop limit
 	other, _ := b.Register(RegisterParams{Harness: "pi", Cwd: "/proj"})
 	var err error

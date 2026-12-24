@@ -44,7 +44,7 @@ function line(p) {
       onclick: () => { open ? ui.expanded.delete(k) : ui.expanded.add(k); changed(); },
       onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } } },
     h('span', { class: 'fl-ts mono', title: p.ts }, clock(p.ts)),
-    who(p), h('span', { class: 'fl-au mono' }, p.author),
+    who(p), h('span', { class: 'fl-au mono' }, p.author), p.project && h('span', { class: 'tag' }, p.project),
     h('span', { class: 'fl-tx' }, p.text),
     open && h('span', { class: 'fl-meta' }, `#${p.channel} · ${ago(p.ts)}`));
 }

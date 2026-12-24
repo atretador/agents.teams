@@ -78,7 +78,7 @@ func TestExpiry(t *testing.T) {
 	if exp := m.Expire(); len(exp) != 1 || exp[0].ID != l.ID {
 		t.Fatalf("expire = %v", exp)
 	}
-	if _, err := m.Renew(l.ID, 0); err == nil {
+	if _, err := m.Renew(l.ID, 0, 0); err == nil {
 		t.Fatal("renew of expired should fail")
 	}
 }

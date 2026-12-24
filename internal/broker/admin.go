@@ -26,26 +26,42 @@ type LeaseParams struct {
 	Reason    string `json:"reason"`
 	TTLS      int    `json:"ttl_s"`
 	WaitS     int    `json:"wait_s"`
+	// ProjectDir is where the user's lease (CLI) is for; an agent's lease counts for its own project.
+	ProjectDir string `json:"project_dir"`
 }
 
 type LeaseResult struct {
 	Granted bool          `json:"granted"`
 	Lease   *model.Lease  `json:"lease,omitempty"`
+	Reason  string        `json:"reason,omitempty"` // why it was not granted
 	Holders []model.Lease `json:"holders,omitempty"`
+	// Available is what is left now, for the caller's project and for the machine (counted resources).
+	Available *model.Available `json:"available,omitempty"`
 }
 
 func (b *Broker) LeaseAcquire(callerID string, p LeaseParams) (LeaseResult, error) {
 	owner := firstNonEmpty(callerID, "user")
+	b.mu.Lock()
+	project, err := b.needProjectLocked(owner)
+	if owner == "user" {
+		project = b.projectOfDirLocked(p.ProjectDir)
+	}
+	b.mu.Unlock()
+	if err != nil {
+		return LeaseResult{}, err
+	}
 	if p.WaitS > 600 {
 		p.WaitS = 600
 	}
-	l, holders, err := b.leases.Acquire(lease.Request{Owner: owner, Resource: p.Resource, Amount: p.Amount, Min: p.Min, Exclusive: p.Exclusive,
+	l, holders, err := b.leases.Acquire(lease.Request{Owner: owner, Project: project, Resource: p.Resource, Amount: p.Amount, Min: p.Min, Exclusive: p.Exclusive,
 		Reason: p.Reason, TTL: time.Duration(p.TTLS) * time.Second, Wait: time.Duration(p.WaitS) * time.Second})
 	if err != nil {
 		return LeaseResult{}, errf("bad_request", "%v", err)
 	}
+	left := b.left(p.Resource, project)
 	if l == nil {
-		return LeaseResult{Granted: false, Holders: holders}, nil
+		why, holders := b.leaseRefusal(p, owner, left, holders)
+		return LeaseResult{Granted: false, Reason: why, Holders: holders, Available: left}, nil
 	}
 	b.mu.Lock()
 	b.emit("lease.granted", owner, "", "", l)
@@ -53,20 +69,77 @@ func (b *Broker) LeaseAcquire(callerID string, p LeaseParams) (LeaseResult, erro
 	if !l.Exclusive {
 		amt = fmt.Sprintf(" ×%d", l.Amount)
 	}
-	b.postLocked("ops", "agents.teams", fmt.Sprintf("🔒 %s%s → %s: %s (until %s)", l.Resource, amt, owner, l.Reason, l.ExpiresAt.Format("15:04")))
+	b.postForLocked(project, "ops", "agents.teams", fmt.Sprintf("🔒 %s%s → %s: %s (until %s)%s", l.Resource, amt, owner, l.Reason, l.ExpiresAt.Format("15:04"), totalText(left)))
 	b.mu.Unlock()
-	return LeaseResult{Granted: true, Lease: l}, nil
+	return LeaseResult{Granted: true, Lease: l, Available: left}, nil
 }
 
-func (b *Broker) LeaseRenew(callerID, id string, ttlS int) (*model.Lease, error) {
-	if l, ok := b.leases.Get(id); ok && callerID != "" && callerID != "user" && l.Owner != callerID {
-		return nil, errf("denied", "lease %s belongs to %s", id, l.Owner)
+// leaseRefusal says why a lease was not granted, and who is in the way: when that is the project's own
+// cap, only the project's leases.
+func (b *Broker) leaseRefusal(p LeaseParams, owner string, left *model.Available, holders []model.Lease) (string, []model.Lease) {
+	for _, h := range holders {
+		if h.Exclusive {
+			return fmt.Sprintf("%s is held exclusively by %s", p.Resource, leaseWho(h)), holders
+		}
 	}
-	l, err := b.leases.Renew(id, time.Duration(ttlS)*time.Second)
+	if w := b.leases.PendingFor(p.Resource, owner); w != nil {
+		return fmt.Sprintf("%s is waiting to have %s to itself; new leases wait until it is done", w.Owner, p.Resource), holders
+	}
+	if p.Exclusive || left == nil {
+		return fmt.Sprintf("%s is in use; an exclusive lease has to wait until nobody holds any", p.Resource), holders
+	}
+	want := max(p.Amount, 1)
+	if p.Min > 0 && p.Min < want {
+		want = p.Min
+	}
+	if pr := left.Project; pr != nil && pr.Cap > 0 && pr.Free < want {
+		mine := []model.Lease{}
+		for _, h := range holders {
+			if h.Project == pr.Name {
+				mine = append(mine, h)
+			}
+		}
+		if pr.Free == 0 {
+			return fmt.Sprintf("%s is at its cap: %d of %d %s", pr.Name, pr.Used, pr.Cap, p.Resource), mine
+		}
+		return fmt.Sprintf("%s has %d of its %d %s left; you asked for %d", pr.Name, pr.Free, pr.Cap, p.Resource, want), mine
+	}
+	if left.Machine.Free >= want {
+		return fmt.Sprintf("there was no room for %d %s, but there is now: ask again", want, p.Resource), nil
+	}
+	return fmt.Sprintf("the machine has %d of %d %s left; you asked for %d", left.Machine.Free, left.Machine.Total, p.Resource, want), holders
+}
+
+type RenewResult struct {
+	model.Lease
+	Available *model.Available `json:"available,omitempty"`
+}
+
+// LeaseRenew extends a lease, and with an amount gives part of it back.
+func (b *Broker) LeaseRenew(callerID, id string, ttlS, amount int) (*RenewResult, error) {
+	was, ok := b.leases.Get(id)
+	if ok && callerID != "" && callerID != "user" && was.Owner != callerID {
+		return nil, errf("denied", "lease %s belongs to %s", id, was.Owner)
+	}
+	if ok && was.Auto {
+		return nil, errf("denied", "the broker holds lease %s for a model at work: it ends with that work", id)
+	}
+	l, err := b.leases.Renew(id, time.Duration(ttlS)*time.Second, amount)
 	if err != nil {
-		return nil, errf("not_found", "%v", err)
+		if !ok {
+			return nil, errf("not_found", "%v", err)
+		}
+		return nil, errf("bad_request", "%v", err)
 	}
-	return l, nil
+	left := b.left(l.Resource, l.Project)
+	if l.Amount < was.Amount {
+		b.mu.Lock()
+		b.emit("lease.resized", l.Owner, "", "", l)
+		b.postForLocked(l.Project, "ops", "agents.teams", fmt.Sprintf("🔓 %s ×%d → ×%d by %s%s", l.Resource, was.Amount, l.Amount, firstNonEmpty(callerID, "user"), totalText(left)))
+		b.mu.Unlock()
+		go b.schedule()
+	}
+	return &RenewResult{Lease: *l, Available: left}, nil
 }
 
 func (b *Broker) LeaseRelease(callerID, id string) error {
@@ -74,7 +147,7 @@ func (b *Broker) LeaseRelease(callerID, id string) error {
 		if l.Owner != callerID {
 			return errf("denied", "lease %s belongs to %s", id, l.Owner)
 		}
-		if l.Worker != "" || l.Task != "" {
+		if l.Worker != "" || l.Task != "" || l.Auto {
 			return errf("denied", "lease %s is held for %s's work and ends with it (abort the task to release it early)", id, firstNonEmpty(l.Worker, l.Task))
 		}
 	}
@@ -84,7 +157,7 @@ func (b *Broker) LeaseRelease(callerID, id string) error {
 	}
 	b.mu.Lock()
 	b.emit("lease.released", l.Owner, "", "", l)
-	b.postLocked("ops", "agents.teams", fmt.Sprintf("🔓 %s released by %s", l.Resource, firstNonEmpty(callerID, "user")))
+	b.postForLocked(l.Project, "ops", "agents.teams", fmt.Sprintf("🔓 %s released by %s", l.Resource, firstNonEmpty(callerID, "user")))
 	b.mu.Unlock()
 	go b.schedule()
 	return nil
@@ -101,8 +174,16 @@ func (b *Broker) Guide(callerID string) (model.Guide, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g := model.Guide{AgentID: caller.ID, Master: b.cfg.Policy.Master, Paused: b.paused, Can: map[string]string{}, Roles: []model.GuideRole{}}
-	g.Enabled = g.Master || caller.ID == "user"
+	g := model.Guide{AgentID: caller.ID, Paused: b.paused, Can: map[string]string{}, Roles: []model.GuideRole{}}
+	g.Enabled = caller.ID == "user"
+	var needProject error
+	if a := b.agents[caller.ID]; a != nil {
+		var name string
+		if name, needProject = b.needProjectLocked(a.ID); needProject == nil {
+			pr := b.projectLocked(name)
+			g.Project, g.Enabled = &pr, pr.Delegate
+		}
+	}
 	now := time.Now()
 	g.WhenFull = b.cfg.Limits.WhenFull
 	if caller.ID == "user" {
@@ -120,8 +201,10 @@ func (b *Broker) Guide(callerID string) (model.Guide, error) {
 			guidance = append(guidance, s)
 		}
 	}
-	if !g.Enabled {
-		guidance = append([]string{"Delegation is switched OFF by the user right now. Do the work yourself."}, guidance...)
+	if needProject != nil {
+		guidance = append([]string{needProject.(*Err).Msg}, guidance...)
+	} else if !g.Enabled {
+		guidance = append([]string{"The user has switched delegation OFF for project " + g.Project.Name + ". Do the work yourself."}, guidance...)
 	}
 	g.Guidance = strings.Join(guidance, "\n\n")
 	if g.Enabled {
@@ -183,7 +266,12 @@ func (b *Broker) Guide(callerID string) (model.Guide, error) {
 			g.Can["delegate"] = r.Action
 		}
 	}
-	g.LeasesHint = "Before heavy work call at_lease_acquire: resource \"cpu.threads\" with amount = threads you want (use the granted amount in CPUQuota/-m:N/-t N), or an exclusive GPU resource from at_lease_status. Release with at_lease_release when done."
+	g.LeasesHint = "Before heavy work call at_lease_acquire: resource \"cpu.threads\" with amount = threads you want (use the granted amount in CPUQuota/-m:N/-t N), or an exclusive GPU resource from at_lease_status. Release with at_lease_release when done. Every answer says what is left for your project and on the machine: go by that, not by a limit you were told earlier."
+	if g.Project != nil {
+		for _, res := range sortedKeys(g.Project.Caps) {
+			g.LeasesHint += fmt.Sprintf(" All sessions of %s together may lease %d %s%s.", g.Project.Name, g.Project.Caps[res], res, b.capUseLocked(g.Project.Name, res))
+		}
+	}
 	if caller.Harness == "claude" && caller.Kind == "attached" {
 		g.HowToWait = fmt.Sprintf("To be woken when results or questions arrive, run as a background Bash command: agents-teams wait --agent %s --timeout 600 — it exits when something lands in your inbox; then call at_inbox.", caller.ID)
 	}
@@ -198,7 +286,7 @@ type Status struct {
 	Approvals []model.Approval  `json:"approvals"`
 	Questions []model.Question  `json:"questions"`
 	Ops       []model.Post      `json:"ops"`
-	Master    bool              `json:"master"`
+	Projects  []model.Project   `json:"projects"` // caps, what is in use, and who works in them
 	Paused    bool              `json:"paused"`
 	You       string            `json:"you"`
 	Seq       int64             `json:"seq"`
@@ -218,26 +306,14 @@ func (b *Broker) Status(callerID string) Status {
 		}
 	}
 	b.mu.Lock()
-	s.Master, s.Paused, s.Seq = b.cfg.Policy.Master, b.paused, b.seq
+	s.Paused, s.Seq = b.paused, b.seq
 	s.Down = b.modelsDownLocked()
+	s.Projects = b.projectsLocked().Projects
 	b.mu.Unlock()
 	return s
 }
 
 // ---- control & config ----
-
-func (b *Broker) SetMaster(on bool) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	nc := *b.cfg
-	nc.Policy.Master = on
-	if err := config.Save(&nc); err != nil {
-		return err
-	}
-	b.applyConfigLocked(&nc)
-	b.emit("master.changed", "user", "", "", map[string]bool{"on": on})
-	return nil
-}
 
 func (b *Broker) SetPaused(paused bool) {
 	b.mu.Lock()
@@ -284,7 +360,7 @@ func (b *Broker) ConfigPut(raw string) (*config.Config, error) {
 	return c, nil
 }
 
-// ConfigSet sets one dotted path in the JSON form, e.g. "policy.master" or "grants.claude.roles".
+// ConfigSet sets one dotted path in the JSON form, e.g. "limits.max_spawned" or "grants.claude.roles".
 func (b *Broker) ConfigSet(path string, value json.RawMessage) (*config.Config, error) {
 	b.mu.Lock()
 	cur, _ := json.Marshal(b.cfg)
@@ -351,7 +427,8 @@ func setPath(node any, path []string, val any) (any, error) {
 }
 
 func (b *Broker) applyConfigLocked(c *config.Config) {
-	b.cfg = c
+	old := b.cfg.Projects
+	b.cfg, b.cfgBroken = c, false
 	if s, err := config.Encode(c); err == nil {
 		if raw, err := os.ReadFile(config.Path()); err == nil {
 			b.cfgRaw = string(raw)
@@ -363,7 +440,9 @@ func (b *Broker) applyConfigLocked(c *config.Config) {
 		b.cfgMod = fi.ModTime()
 	}
 	b.leases.SetResources(c.LeaseResources())
+	b.syncProjectsLocked()
 	b.emit("config.changed", "user", "", "", map[string]any{})
+	b.postProjectChangesLocked(old)
 }
 
 func (b *Broker) checkConfigFile() {
@@ -386,6 +465,7 @@ func (b *Broker) checkConfigFile() {
 	defer b.mu.Unlock()
 	b.cfgMod = fi.ModTime()
 	if err != nil {
+		b.cfgBroken = true
 		b.log.Printf("config file has errors, keeping the previous config: %v", err)
 		b.postLocked("ops", "agents.teams", "config.toml has errors, keeping the previous config: "+err.Error())
 		return

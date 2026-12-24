@@ -146,7 +146,7 @@ function renderFields() {
       : t.agent_id && h('span', { class: 'mono dim' }, `${t.agent_id} (gone)`)],
     ['Tokens', a && `${tok(a.usage?.input_tokens)} in / ${tok(a.usage?.output_tokens)} out` + (a.usage?.cost_usd ? ` ($${a.usage.cost_usd.toFixed(2)})` : '') + ` - ${a.turns || 0} turns`],
     ['Created', t.created_at && `${ago(t.created_at)} by ${t.created_by || '?'} - elapsed ${elapsed(t)}`],
-    ['Project', t.project_dir && h('span', { class: 'mono' }, t.project_dir)],
+    ['Project', t.project_dir && h('span', null, t.project && h('b', null, t.project, ' '), h('span', { class: 'mono' }, t.project_dir))],
     ['Worktree', t.worktree && h('span', { class: 'mono' }, t.worktree)],
     ['Chain', t.chain?.length && h('span', { class: 'mono' }, t.chain.join(' → '))],
     ['Budget', t.budget && Object.entries(t.budget).filter(([, v]) => v).map(([k, v]) => `${k.replace('max_', '')}: ${v}`).join(', ')],

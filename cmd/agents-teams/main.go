@@ -68,13 +68,20 @@ Work:
   post <ops|lobby|task:ID> <text>
   abort <agent> | close <agent>
 
+Projects (agents need one to lease, post or delegate; they register their own folder themselves):
+  projects                       registered projects: what they lease, caps, agents; and who works without one
+  project add [folder] [--name N]     register one (default: the repository you are in)
+  project cap <name> <n|none> [--resource R]
+                                 what all its sessions may lease together (default: cpu.threads)
+  project rename <name> <new> | project rm <name>
+  off <project> | on <project>   may its sessions and workers use subagents
+
 Control:
-  off | on                       master switch for all delegation
-  pause | resume                 pause: no new workers, running turns aborted
+  pause | resume                 pause: no new workers anywhere, running turns aborted
   approvals                      pending approvals
   approve <id> | block <id> | always <id>
   lease acquire <resource> [--amount N] [--min N] [--exclusive] [--ttl S] [--wait S] <reason>
-  lease release <id> | lease renew <id> [--ttl S] | lease status
+  lease release <id> | lease renew <id> [--ttl S] [--amount N: keep only N of it] | lease status
   config path|get|edit|set <dotted.path> <json value>
   export [--since RFC3339] [--types a,b]   audit log as JSONL on stdout
   rpc <method> [json params]     raw call
@@ -247,9 +254,12 @@ func cli(cmd string, rest []string) error {
 		if _, err := call(*agent, "status", nil, &s); err != nil {
 			return err
 		}
-		onoff := map[bool]string{true: "on", false: "OFF"}
-		fmt.Printf("delegation %s%s   events %d   db %.1f MB\n", onoff[s.Master], map[bool]string{true: "   PAUSED", false: ""}[s.Paused], s.Seq, float64(s.DBBytes)/1e6)
+		fmt.Printf("events %d   db %.1f MB%s\n", s.Seq, float64(s.DBBytes)/1e6, map[bool]string{true: "   ALL WORKERS PAUSED", false: ""}[s.Paused])
 		printAgents(s.Agents)
+		if len(s.Projects) > 0 {
+			fmt.Println("\nProjects:")
+			printProjects(os.Stdout, s.Projects)
+		}
 		if len(s.Tasks) > 0 {
 			fmt.Println("\nOpen tasks:")
 			printTasks(s.Tasks)
@@ -512,12 +522,17 @@ func cli(cmd string, rest []string) error {
 		_, err := call(os.Getenv("AT_AGENT_ID"), cmd, map[string]any{"id": rest[0]}, nil)
 		return err
 
+	case "projects":
+		return cmdProjects()
+
+	case "project":
+		return projectCmd(rest)
+
 	case "off", "on":
-		_, err := call("", "master.set", map[string]any{"on": cmd == "on"}, nil)
-		if err == nil {
-			fmt.Println("delegation", map[string]string{"on": "on", "off": "OFF"}[cmd])
+		if len(rest) != 1 {
+			return fmt.Errorf("usage: %s <project>   (`agents-teams projects` lists them; `agents-teams pause` stops all workers)", cmd)
 		}
-		return err
+		return setProject(map[string]any{"name": rest[0], "delegate": cmd == "on"})
 
 	case "pause", "resume":
 		_, err := call("", "pause.set", map[string]any{"paused": cmd == "pause"}, nil)
@@ -625,23 +640,28 @@ func leaseCmd(rest []string) error {
 		if err != nil || len(pos) < 2 {
 			return fmt.Errorf("usage: lease acquire <resource> [--amount N] <reason>")
 		}
+		cwd, _ := os.Getwd() // whose project a lease of the user's counts for
 		raw, err := call(*agent, "lease.acquire", map[string]any{"resource": pos[0], "amount": *amount, "min": *min, "exclusive": *excl,
-			"ttl_s": *ttl, "wait_s": *wait, "reason": strings.Join(pos[1:], " ")}, nil)
+			"ttl_s": *ttl, "wait_s": *wait, "reason": strings.Join(pos[1:], " "), "project_dir": cwd}, nil)
 		if err == nil {
 			printJSON(raw)
 		}
 		return err
 	case "release", "renew":
-		var ttl *int
-		_, pos, err := parse("lease", rest[1:], func(fs *flag.FlagSet) { agent = agentFlag(fs); ttl = fs.Int("ttl", 900, "seconds") })
+		var ttl, amount *int
+		_, pos, err := parse("lease", rest[1:], func(fs *flag.FlagSet) {
+			agent = agentFlag(fs)
+			ttl = fs.Int("ttl", 0, "seconds from now (default 900; with --amount: unchanged)")
+			amount = fs.Int("amount", 0, "keep only this much of it")
+		})
 		if err != nil || len(pos) != 1 {
-			return fmt.Errorf("usage: lease %s <id>", rest[0])
+			return fmt.Errorf("usage: lease release <id> | lease renew <id> [--ttl S] [--amount N]")
 		}
 		if rest[0] == "release" {
 			_, err = call(*agent, "lease.release", map[string]any{"id": pos[0]}, nil)
 			return err
 		}
-		raw, err := call(*agent, "lease.renew", map[string]any{"id": pos[0], "ttl_s": *ttl}, nil)
+		raw, err := call(*agent, "lease.renew", map[string]any{"id": pos[0], "ttl_s": *ttl, "amount": *amount}, nil)
 		if err == nil {
 			printJSON(raw)
 		}
@@ -706,10 +726,10 @@ func printAgents(as []model.Agent) {
 		return
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tKIND\tSTATE\tROLE\tMODEL\tTASK\tTOKENS\tAGE\tDIR")
+	fmt.Fprintln(w, "ID\tPROJECT\tKIND\tSTATE\tROLE\tMODEL\tTASK\tTOKENS\tAGE\tDIR")
 	sort.Slice(as, func(i, j int) bool { return as[i].StartedAt.Before(as[j].StartedAt) })
 	for _, a := range as {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", a.ID, a.Kind, a.State, a.Role, a.Model, a.TaskID,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", a.ID, firstNonEmptyStr(a.Project, "-"), a.Kind, a.State, a.Role, a.Model, a.TaskID,
 			a.Usage.InputTokens+a.Usage.OutputTokens, ago(a.StartedAt), a.Cwd)
 	}
 	w.Flush()

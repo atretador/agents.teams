@@ -68,21 +68,29 @@ func (b *Broker) Delegate(callerID string, p DelegateParams) (DelegateResult, er
 		b.emit("policy.denied", caller.ID, "", caller.ID, map[string]any{"verb": "delegate", "role": p.Role, "to": p.To, "reason": reason})
 		return DelegateResult{State: "denied", Reason: reason}, nil
 	}
-	if !b.cfg.Policy.Master && caller.ID != "user" {
-		return deny("delegation is switched off (master switch)")
+	project := p.ProjectDir
+	if a := b.agents[caller.ID]; a != nil {
+		if project == "" {
+			project = b.workDirLocked(a)
+		}
+		// both its own project and the one the work is in must allow subagents
+		mine, err := b.needProjectLocked(a.ID)
+		if err != nil {
+			return DelegateResult{}, err
+		}
+		theirs := b.projectOfDirLocked(project)
+		if theirs == "" {
+			return DelegateResult{}, b.noProjectLocked(a, project)
+		}
+		for _, n := range []string{mine, theirs} {
+			if !b.cfg.Projects[n].Delegate {
+				return deny("the user has switched delegation off for project " + n)
+			}
+		}
 	}
 	chain := b.chainOfLocked(caller.ID)
 	if len(chain) >= b.cfg.Policy.MaxDepth && caller.ID != "user" {
 		return deny(fmt.Sprintf("delegation depth limit (%d) reached: %s", b.cfg.Policy.MaxDepth, strings.Join(chain, " → ")))
-	}
-	project := p.ProjectDir
-	if project == "" {
-		if a := b.agents[caller.ID]; a != nil {
-			project = a.Cwd
-			if t := b.tasks[a.TaskID]; t != nil && t.ProjectDir != "" {
-				project = t.ProjectDir // workers delegate on behalf of the original project, not their worktree
-			}
-		}
 	}
 	title := p.Title
 	if title == "" {
@@ -328,6 +336,9 @@ func (b *Broker) TaskCreate(callerID string, p TaskCreateParams) (*model.Task, e
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if _, err := b.needProjectLocked(callerID); err != nil {
+		return nil, err
+	}
 	caller := b.callerLocked(callerID)
 	d := policy.Evaluate(b.cfg.Policy.Rules, policy.Request{Caller: caller, Verb: "create_task", Project: p.ProjectDir})
 	if d.Action == "deny" {
@@ -335,7 +346,7 @@ func (b *Broker) TaskCreate(callerID string, p TaskCreateParams) (*model.Task, e
 	}
 	if p.ProjectDir == "" {
 		if a := b.agents[callerID]; a != nil {
-			p.ProjectDir = a.Cwd
+			p.ProjectDir = b.workDirLocked(a)
 		}
 	}
 	t := &model.Task{ID: b.nextID("t"), Title: p.Title, Body: firstNonEmpty(p.Body, p.Title), State: model.TaskBacklog, Role: p.Role,
@@ -437,7 +448,11 @@ func (b *Broker) TaskComment(callerID, id, text string) (*model.Post, error) {
 	if t == nil {
 		return nil, errf("not_found", "no task %q", id)
 	}
-	p := b.postLocked("task:"+id, firstNonEmpty(callerID, "user"), text)
+	project, err := b.needProjectLocked(callerID)
+	if err != nil {
+		return nil, err
+	}
+	p := b.postForLocked(project, "task:"+id, firstNonEmpty(callerID, "user"), text)
 	// a comment on a card reaches its assignee
 	if t.AgentID != "" && t.AgentID != callerID && t.State != model.TaskDone {
 		b.pushToAgentLocked(t.AgentID, fmt.Sprintf("[comment on %s from %s] %s", id, firstNonEmpty(callerID, "user"), text), adapter.ModeFollowUp)
@@ -451,7 +466,9 @@ func (b *Broker) TaskList(state string, limit int) []model.Task {
 	out := []model.Task{}
 	for _, t := range b.tasks {
 		if state == "" || t.State == state {
-			out = append(out, *t)
+			c := *t
+			c.Project = b.projectOfDirLocked(t.ProjectDir)
+			out = append(out, c)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
@@ -472,6 +489,7 @@ func (b *Broker) TaskGet(id string) (*model.Task, []model.Post, []model.Event, e
 		return nil, nil, nil, errf("not_found", "no task %q", id)
 	}
 	c := *t
+	c.Project = b.projectOfDirLocked(t.ProjectDir)
 	b.mu.Unlock()
 	posts, _ := b.st.Posts("task:"+id, 0, 500)
 	evs, _ := b.eventsForTask(id)

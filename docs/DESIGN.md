@@ -14,8 +14,8 @@ controls live from a CLI and a web dashboard.
   and so on.
 - Two-way messaging: send, steer, follow up, abort; workers can ask questions
   back and get answers.
-- The user decides who may delegate to whom (allow / ask / deny), with a master
-  off switch, concurrency limits and budgets, editable live.
+- The user decides who may delegate to whom (allow / ask / deny), with a switch
+  per project, concurrency limits and budgets, editable live.
 - Approval requests reach the user as desktop notifications (Allow | Block), and
   through agents.away on the phone when away.
 - Sessions budget the machine's resources (GPU, VRAM, CPU threads, RAM) through leases, so they queue or scale down instead of overloading the host.
@@ -84,7 +84,8 @@ How a message is delivered to a worker:
 | Tool | Purpose |
 |---|---|
 | `at_guide()` | The current live "when to use" guidance and what this caller may do right now |
-| `at_status()` | Agents, tasks, queue, leases, recent `#ops` posts |
+| `at_project_register(dir?, name?)` | Register the project the caller works in (section 7a) |
+| `at_status()` | Agents, tasks, queue, leases, projects, recent `#ops` posts |
 | `at_delegate(to, task, profile?, budget?, wait?)` | Create a card and assign it to an agent id, a harness or a role; spawns if needed. Subject to policy. |
 | `at_send(to, text, mode?)` | Message an agent (`prompt`, `steer` or `follow_up`) |
 | `at_inbox(since?)` | Messages, answers and results addressed to me |
@@ -95,7 +96,7 @@ How a message is delivered to a worker:
 | `at_lease_acquire(resource, amount or exclusive, reason, ttl)` / `at_lease_renew` / `at_lease_release` / `at_lease_status` | Resource coordination |
 | `at_abort(id)` / `at_close(id)` / `at_transcript(id, last_n)` | Worker control |
 
-The CLI mirrors all of these: `agents-teams delegate|send|wait|ls|lease|policy|off|on|…`.
+The CLI mirrors all of these: `agents-teams delegate|send|wait|ls|lease|policy|project|…`.
 
 ## 5. Policy
 
@@ -103,7 +104,7 @@ An ordered rule list; the first rule that matches decides the action.
 
 ```toml
 [policy]
-master = "on"            # "off" = no delegation for anyone
+new_projects_delegate = true   # the switch a newly registered project starts with (section 7a)
 ask_timeout = "5m"       # unanswered ask = deny
 
 [[policy.rule]]
@@ -204,6 +205,45 @@ action = "deny"
 - **Integration:** existing ad-hoc GPU locks (lock files in skills or scripts)
   can move onto `at_lease_acquire`, so there is one lock.
 - **Visibility:** every grant and release is posted to `#ops` automatically.
+- **Restart:** what sessions hold is saved and put back when the broker starts, under the
+  same ids. Counting from 0 would lease the threads of running work out again.
+
+## 7a. Projects
+
+What the user limits is a project, not a session: six sessions on one game share its
+threads. A project is a folder with a name, caps and a switch for using subagents.
+
+```toml
+[projects.game]
+dir = "/home/you/src/game"
+delegate = true                   # its sessions and workers may use subagents
+caps = { "cpu.threads" = 24 }     # what all its agents may lease together, per counted resource
+```
+
+- **Required for agents.** Leasing, posting and delegating need a project; without one
+  the call fails with `no_project`. The user needs none.
+- **By folder.** An agent belongs to the closest registered folder above its own. Git
+  worktrees usually live elsewhere, so the main checkout counts too. A worker belongs to
+  its task's project. A session started outside any project (the home folder) belongs to
+  the one it names; one started inside a project cannot leave it, or the cap would mean
+  little.
+- **Agents register, the user manages.** An agent may register the repository it is in,
+  which then has no caps and the default switch. It may not register a folder that holds
+  other projects or the home folder: everything below would silently belong to it. Caps,
+  the switch, renaming and removing are the user's.
+- **The switch** replaces the former master switch. The caller's project and the project
+  the work is in must both allow it. `pause` still stops all workers at once.
+- **Caps are checked where leases are granted**, on top of the machine's total. A cap is
+  a limit and reserves nothing. Leases the broker takes for a local model (`uses`) count
+  for the machine only: the engine is shared, and one explorer would use up a small cap.
+- **A changed cap is not pushed.** Claude Code sessions cannot be reached reliably, but
+  every session that does heavy work calls the lease tools. So each lease answer carries
+  the cap, the project's total and what is left, and the change itself is one post in
+  `#ops`. A lowered cap takes nothing away; `at_lease_renew` with an `amount` lets a
+  session give part of a lease back, which releasing and leasing again could not do while
+  the project is over its cap.
+- **The config file is shared.** Agents registering a project write `config.toml`. The
+  broker first picks up an edit made by hand, and refuses while the file has errors.
 
 ## 8. Profiles
 
@@ -383,7 +423,9 @@ export = "jsonl"         # agents-teams export --since … writes an audit file
   - the worktree diff;
   - buttons to post, answer, steer, abort and approve.
 - **Channels:** `#ops` and `#lobby`.
-- **Header:** master switch, pause all, agents strip, lease bars (GPU, VRAM, CPU).
+- **Projects:** each project's caps and use, its switch for subagents, who works in it,
+  and folders with sessions that are in no project.
+- **Header:** pause all, agents strip, lease bars (GPU, VRAM, CPU).
 - **Settings:** policy rules, guidance text, role map, provider limits, budgets,
   profiles.
 

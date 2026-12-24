@@ -198,13 +198,14 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 		return b.LeaseAcquire(caller, p)
 	case "lease.renew":
 		p, err := decode[struct {
-			ID   string `json:"id"`
-			TTLS int    `json:"ttl_s"`
+			ID     string `json:"id"`
+			TTLS   int    `json:"ttl_s"`
+			Amount int    `json:"amount"`
 		}](raw)
 		if err != nil {
 			return nil, err
 		}
-		return b.LeaseRenew(caller, p.ID, p.TTLS)
+		return b.LeaseRenew(caller, p.ID, p.TTLS, p.Amount)
 	case "lease.release":
 		p, err := decode[idParam](raw)
 		if err != nil {
@@ -213,13 +214,21 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 		return nil, b.LeaseRelease(caller, p.ID)
 	case "lease.status":
 		res, leases := b.LeaseStatus()
-		return map[string]any{"resources": res, "leases": leases}, nil
+		return map[string]any{"resources": res, "leases": leases, "projects": b.Projects().Projects}, nil
+	case "project.list":
+		return b.Projects(), nil
+	case "project.register":
+		p, err := decode[broker.ProjectRegisterParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return b.ProjectRegister(caller, p)
 	}
 
 	// user-only methods
 	if err := userOnly(caller); err != nil {
 		switch method {
-		case "approval.list", "approval.decide", "master.set", "pause.set", "config.get", "config.put", "config.set", "export", "managed.status", "brokers.get", "brokers.runtimes", "brokers.key.set", "brokers.test", "models.probe":
+		case "approval.list", "approval.decide", "project.set", "project.remove", "pause.set", "config.get", "config.put", "config.set", "export", "managed.status", "brokers.get", "brokers.runtimes", "brokers.key.set", "brokers.test", "models.probe":
 			return nil, err
 		}
 	}
@@ -235,14 +244,20 @@ func (s *Server) dispatch(ctx context.Context, caller, method string, raw json.R
 			return nil, err
 		}
 		return b.ApprovalDecide("user", p.ID, p.Decision)
-	case "master.set":
+	case "project.set":
+		p, err := decode[broker.ProjectSetParams](raw)
+		if err != nil {
+			return nil, err
+		}
+		return b.ProjectSet(p)
+	case "project.remove":
 		p, err := decode[struct {
-			On bool `json:"on"`
+			Name string `json:"name"`
 		}](raw)
 		if err != nil {
 			return nil, err
 		}
-		return nil, b.SetMaster(p.On)
+		return nil, b.ProjectRemove(p.Name)
 	case "pause.set":
 		p, err := decode[struct {
 			Paused bool `json:"paused"`

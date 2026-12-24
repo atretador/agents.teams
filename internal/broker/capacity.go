@@ -260,7 +260,7 @@ func (b *Broker) reserveNotedLocked(entry, owner, task, why string) ([]string, [
 	notes := b.leaseNotesLocked(entry)
 	var ids []string
 	for _, req := range b.needsLocked(b.targetLocked(entry)) {
-		req.Owner, req.Task, req.Reason, req.TTL = owner, task, why, modelLeaseTTL
+		req.Owner, req.Task, req.Reason, req.TTL, req.Auto = owner, task, why, modelLeaseTTL, true
 		l, holders, err := b.leases.Acquire(req)
 		if err != nil || l == nil {
 			b.releaseLeasesLocked(ids)
@@ -293,7 +293,7 @@ func (b *Broker) syncModelLeasesLocked(a *agentRT) {
 	case want && len(a.modelLeases) == 0:
 		t := b.targetLocked(a.modelEntry)
 		for _, req := range b.needsLocked(t) {
-			req.Owner, req.Force, req.Reason, req.TTL = a.ID, true, t.Label()+" in use", modelLeaseTTL
+			req.Owner, req.Force, req.Reason, req.TTL, req.Auto = a.ID, true, t.Label()+" in use", modelLeaseTTL, true
 			l, _, err := b.leases.Acquire(req)
 			if err == nil && l != nil {
 				a.modelLeases = append(a.modelLeases, l.ID)

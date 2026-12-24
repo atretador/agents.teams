@@ -15,7 +15,7 @@ carries the `pi.extensions` manifest, so the directory is a pi package: `pi inst
   (or `/teams reconnect`) retries; on success the tools appear (`pi.registerTool` works after startup).
   If the broker dies later, tool calls throw "agents.teams broker is not running" (reported to the model
   as a tool error) and the inbox loop reconnects (re-`register`) every 5 s.
-- Tools (all 22 from API.md): `at_guide at_status at_delegate at_send at_inbox at_wait at_ask at_answer
+- Tools (all 22 from API.md): `at_guide at_project_register at_status at_delegate at_send at_inbox at_wait at_ask at_answer
   at_task_create/update/comment/claim/get at_post at_lease_acquire/renew/release/status at_abort at_close
   at_transcript`. TypeBox schemas, each a thin RPC call returning the JSON result as text (truncated at
   40 kB). RPC errors are thrown, so pi marks them `isError`. `at_wait` caps at 90 s.

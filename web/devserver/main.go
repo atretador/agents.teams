@@ -12,8 +12,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +33,6 @@ var (
 	subs    = map[chan M]bool{}
 	cfg     = config.Default()
 	cfgTOML string
-	master  = true
 	paused  bool
 	agents  []M
 	tasks   []M
@@ -72,14 +74,15 @@ func usage(in, out int, cost float64) M {
 
 func seed() {
 	agents = []M{
-		{"id": "claude-1", "kind": "attached", "harness": "claude", "model": "claude-opus-4", "role": "", "cwd": "/home/dev/src/agents.teams", "pid": 4242, "state": "working", "task_id": "", "name": "main", "started_at": now(-3 * time.Hour), "usage": usage(120000, 18000, 2.4), "turns": 41},
-		{"id": "pi-1", "kind": "attached", "harness": "pi", "model": "local/large-model", "cwd": "/home/dev/src/game", "pid": 5151, "state": "idle", "started_at": now(-80 * time.Minute), "usage": usage(54000, 6000, 0), "turns": 12},
-		{"id": "w-ex1", "kind": "spawned", "harness": "opencode", "model": "opencode/mimo-v2.5", "role": "explorer", "parent": "claude-1", "state": "working", "task_id": "t3", "started_at": now(-6 * time.Minute), "usage": usage(31000, 2200, 0.01), "turns": 9},
-		{"id": "w-im1", "kind": "spawned", "harness": "pi", "model": "local/large-model", "role": "implementer", "parent": "pi-1", "state": "waiting_user", "task_id": "t4", "started_at": now(-25 * time.Minute), "usage": usage(88000, 9100, 0), "turns": 22},
+		{"id": "claude-1", "kind": "attached", "harness": "claude", "model": "claude-opus-4", "role": "", "cwd": "/home/dev/src/agents.teams", "pid": 4242, "state": "working", "task_id": "", "name": "main", "project": "agents.teams", "started_at": now(-3 * time.Hour), "usage": usage(120000, 18000, 2.4), "turns": 41},
+		{"id": "pi-1", "kind": "attached", "harness": "pi", "model": "local/large-model", "cwd": "/home/dev/src/game", "pid": 5151, "state": "idle", "project": "game", "started_at": now(-80 * time.Minute), "usage": usage(54000, 6000, 0), "turns": 12},
+		{"id": "codex-1", "kind": "attached", "harness": "codex", "model": "gpt-5.5-codex", "cwd": "/home/dev/src/website", "pid": 6161, "state": "idle", "started_at": now(-9 * time.Minute), "usage": usage(8000, 900, 0), "turns": 2},
+		{"id": "w-ex1", "kind": "spawned", "harness": "opencode", "model": "opencode/mimo-v2.5", "role": "explorer", "project": "agents.teams", "parent": "claude-1", "state": "working", "task_id": "t3", "started_at": now(-6 * time.Minute), "usage": usage(31000, 2200, 0.01), "turns": 9},
+		{"id": "w-im1", "kind": "spawned", "harness": "pi", "model": "local/large-model", "role": "implementer", "project": "agents.teams", "parent": "pi-1", "state": "waiting_user", "task_id": "t4", "started_at": now(-25 * time.Minute), "usage": usage(88000, 9100, 0), "turns": 22},
 		{"id": "w-rv0", "kind": "spawned", "harness": "opencode", "model": "opencode/deepseek-v4-flash-free", "role": "reviewer", "state": "exited", "task_id": "t6", "started_at": now(-2 * time.Hour), "usage": usage(40000, 3000, 0), "turns": 7},
 	}
 	mk := func(i, title, state, role, agent string, age time.Duration) M {
-		return M{"id": i, "title": title, "body": "Details for: " + title, "state": state, "role": role, "agent_id": agent, "created_by": "claude-1", "project_dir": "/home/dev/src/agents.teams", "worktree": "", "chain": []string{"claude-1"}, "outcome": "", "result": "", "created_at": now(-age), "updated_at": now(-age / 2), "budget": M{"max_turns": 30, "max_minutes": 15}}
+		return M{"id": i, "title": title, "body": "Details for: " + title, "state": state, "role": role, "agent_id": agent, "created_by": "claude-1", "project_dir": "/home/dev/src/agents.teams", "project": "agents.teams", "worktree": "", "chain": []string{"claude-1"}, "outcome": "", "result": "", "created_at": now(-age), "updated_at": now(-age / 2), "budget": M{"max_turns": 30, "max_minutes": 15}}
 	}
 	tasks = []M{
 		mk("t1", "Write integration tests for lease expiry", "backlog", "tester", "", 50*time.Minute),
@@ -102,18 +105,21 @@ func seed() {
 	}
 	apprs = []M{{"id": "a1", "from": "pi-1", "verb": "delegate", "target": "role:implementer", "role": "implementer", "class": "claude", "task_id": "t5", "summary": "pi-1 wants to start an implementer on claude:sonnet for 'Implement retention pruning'", "state": "pending", "created_at": now(-9 * time.Minute)}}
 	leases = []M{
-		{"id": "l1", "resource": "gpu.vram", "amount": 14, "owner": "w-ex1", "reason": "embedding batch", "acquired_at": now(-5 * time.Minute), "expires_at": now(10 * time.Minute)},
-		{"id": "l2", "resource": "cpu.threads", "amount": 6, "owner": "claude-1", "reason": "go test ./...", "acquired_at": now(-2 * time.Minute), "expires_at": now(13 * time.Minute)},
-		{"id": "l3", "resource": "cpu.threads", "amount": 4, "owner": "w-im1", "reason": "build", "acquired_at": now(-9 * time.Minute), "expires_at": now(6 * time.Minute)},
-		{"id": "l4", "resource": "gpu", "amount": 1, "exclusive": true, "owner": "pi-1", "reason": "3D asset generation", "acquired_at": now(-1 * time.Minute), "expires_at": now(14 * time.Minute)},
+		{"id": "l1", "resource": "gpu.vram", "amount": 14, "owner": "claude-1", "worker": "w-im1", "auto": true, "reason": "local/large-model in use", "acquired_at": now(-5 * time.Minute), "expires_at": now(10 * time.Minute)},
+		{"id": "l2", "resource": "cpu.threads", "amount": 6, "owner": "claude-1", "project": "agents.teams", "reason": "go test ./...", "acquired_at": now(-2 * time.Minute), "expires_at": now(13 * time.Minute)},
+		{"id": "l3", "resource": "cpu.threads", "amount": 4, "owner": "w-im1", "project": "agents.teams", "reason": "build", "acquired_at": now(-9 * time.Minute), "expires_at": now(6 * time.Minute)},
+		{"id": "l4", "resource": "gpu", "amount": 1, "exclusive": true, "owner": "pi-1", "project": "game", "reason": "3D asset generation", "acquired_at": now(-1 * time.Minute), "expires_at": now(14 * time.Minute)},
 	}
 	cfg.Resources["gpu.vram"] = config.Resource{Kind: "counted", Total: 24, Reserved: 10, Unit: "GiB"}
-	cfg.Resources["cpu.threads"] = config.Resource{Kind: "counted", Total: 16, Unit: "threads"} // fixed so demo screenshots do not show the host
+	cfg.Resources["cpu.threads"] = config.Resource{Kind: "counted", Total: 16, Reserved: 2, Unit: "threads"} // fixed so demo screenshots do not show the host
+	cfg.Resources["ram"] = config.Resource{Kind: "counted", Total: 64, Reserved: 14, Unit: "GiB", Note: "system memory"}
+	cfg.Projects["agents.teams"] = config.Project{Dir: "/home/dev/src/agents.teams", Delegate: true, Caps: map[string]int{"cpu.threads": 10}}
+	cfg.Projects["game"] = config.Project{Dir: "/home/dev/src/game", Caps: map[string]int{"cpu.threads": 4, "ram": 16}}
 	posts = []M{
-		{"id": "p1", "channel": "ops", "author": "broker", "text": "lease granted: gpu.vram x14 to w-ex1", "ts": now(-5 * time.Minute)},
+		{"id": "p1", "channel": "ops", "author": "broker", "project": "agents.teams", "text": "🔒 cpu.threads ×6 → claude-1: go test ./... · agents.teams 10/10", "ts": now(-5 * time.Minute)},
 		{"id": "p2", "channel": "ops", "author": "broker", "text": "policy: pi-1 -> role:implementer needs approval (a1)", "ts": now(-9 * time.Minute)},
-		{"id": "p3", "channel": "lobby", "author": "claude-1", "text": "Anyone touched internal/policy recently?", "ts": now(-30 * time.Minute)},
-		{"id": "p4", "channel": "lobby", "author": "pi-1", "text": "No, but w-im1 is working in the api package.", "ts": now(-28 * time.Minute)},
+		{"id": "p3", "channel": "lobby", "author": "claude-1", "project": "agents.teams", "text": "Anyone touched internal/policy recently?", "ts": now(-30 * time.Minute)},
+		{"id": "p4", "channel": "lobby", "author": "pi-1", "project": "game", "text": "No, but w-im1 is working in the api package.", "ts": now(-28 * time.Minute)},
 		{"id": "p5", "channel": "task:t4", "author": "w-im1", "text": "Started on the matrix endpoint; need to know the JSON shape.", "ts": now(-20 * time.Minute)},
 	}
 	emit("agent.text", "w-ex1", "t3", M{"text": "Searching for callers of policy.Evaluate."})
@@ -145,7 +151,7 @@ func status() M {
 			ops = append(ops, p)
 		}
 	}
-	return M{"agents": agents, "tasks": open, "leases": leases, "resources": resources(), "approvals": pending(), "ops": ops, "master": master, "paused": paused,
+	return M{"agents": agents, "tasks": open, "leases": leases, "resources": resources(), "approvals": pending(), "ops": ops, "projects": projects()["projects"], "paused": paused,
 		"models_down": modelsDown}
 }
 
@@ -179,6 +185,50 @@ func crowd() {
 	tasks = append(tasks, M{"id": "t-240", "title": "SG modding gaps (sim), resumed on new model", "body": "x", "state": "working",
 		"role": "implementer-big-cloud-only", "agent_id": "opencode-318", "created_by": "user", "chain": []string{"user"}, "created_at": now(-40 * time.Minute),
 		"updated_at": now(-time.Minute), "budget": M{}})
+}
+
+// projects is the registry with what each project leases, as the broker lists it.
+func projects() M {
+	names := []string{}
+	for n := range cfg.Projects {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := []M{}
+	for _, n := range names {
+		p, used, ids := cfg.Projects[n], map[string]int{}, []string{}
+		for _, l := range leases {
+			if l["project"] == n {
+				used[l["resource"].(string)] += l["amount"].(int)
+			}
+		}
+		for _, a := range agents {
+			if a["project"] == n && a["state"] != "exited" {
+				ids = append(ids, a["id"].(string))
+			}
+		}
+		out = append(out, M{"name": n, "dir": p.Dir, "delegate": p.Delegate, "caps": p.Caps, "used": used, "agents": ids})
+	}
+	free := []M{}
+	for _, a := range agents {
+		if a["project"] == nil && a["kind"] == "attached" {
+			free = append(free, M{"dir": a["cwd"], "agents": []string{a["id"].(string)}})
+		}
+	}
+	return M{"projects": out, "unregistered": free}
+}
+
+// setProjects saves a changed registry the way the broker does: validated, or not at all.
+func setProjects(ps map[string]config.Project) (any, string, string) {
+	old := cfg.Projects
+	cfg.Projects = ps
+	if err := cfg.Validate(); err != nil {
+		cfg.Projects = old
+		return nil, "bad_request", err.Error()
+	}
+	cfgTOML, _ = config.Encode(cfg)
+	emit("config.changed", "", "", M{})
+	return M{}, "", ""
 }
 
 func resources() []M {
@@ -302,10 +352,71 @@ func rpc(method string, p M) (any, string, string) {
 			}
 		}
 		return nil, "not_found", "no such lease"
-	case "master.set":
-		master, _ = p["on"].(bool)
-		emit("master.changed", "", "", M{"on": master})
-		return M{}, "", ""
+	case "project.list":
+		return projects(), "", ""
+	case "project.register":
+		ps, name := maps.Clone(cfg.Projects), str("name")
+		if name == "" {
+			name = filepath.Base(str("dir"))
+		}
+		if _, taken := ps[name]; taken {
+			return nil, "conflict", "there is a project named " + name + " already: pass another name"
+		}
+		ps[name] = config.Project{Dir: str("dir"), Delegate: cfg.Policy.NewProjectsDelegate}
+		if _, code, msg := setProjects(ps); code != "" {
+			return nil, code, msg
+		}
+		for _, a := range agents {
+			if a["cwd"] == str("dir") {
+				a["project"] = name
+			}
+		}
+		return M{"registered": true, "project": M{"name": name}}, "", ""
+	case "project.set":
+		ps, name := maps.Clone(cfg.Projects), str("name")
+		pr, ok := ps[name]
+		if !ok {
+			return nil, "not_found", "no project " + name
+		}
+		if d, ok := p["delegate"].(bool); ok {
+			pr.Delegate = d
+		}
+		if d := str("dir"); d != "" {
+			pr.Dir = d
+		}
+		if caps, ok := p["caps"].(M); ok {
+			pr.Caps = maps.Clone(pr.Caps)
+			if pr.Caps == nil {
+				pr.Caps = map[string]int{}
+			}
+			for r, n := range caps {
+				if pr.Caps[r] = int(n.(float64)); pr.Caps[r] == 0 {
+					delete(pr.Caps, r)
+				}
+			}
+		}
+		if to := str("rename"); to != "" && to != name {
+			delete(ps, name)
+			for _, list := range [][]M{agents, tasks, leases, posts} {
+				for _, x := range list {
+					if x["project"] == name {
+						x["project"] = to
+					}
+				}
+			}
+			name = to
+		}
+		ps[name] = pr
+		return setProjects(ps)
+	case "project.remove":
+		ps := maps.Clone(cfg.Projects)
+		delete(ps, str("name"))
+		for _, a := range agents {
+			if a["project"] == str("name") {
+				delete(a, "project")
+			}
+		}
+		return setProjects(ps)
 	case "pause.set":
 		paused, _ = p["paused"].(bool)
 		emit("pause.changed", "", "", M{"paused": paused})

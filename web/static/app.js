@@ -1,5 +1,6 @@
 import { h, clear, state, subscribe, loadAll, connect, act, load, tok, usageTokens, setToken, getToken, toast, icon, harnessMark } from './lib.js';
 import { board, approvals, channels, leases } from './views.js';
+import { projects } from './projects.js';
 import { settings } from './settings.js';
 import { openDrawer, closeDrawer, drawerTaskId } from './drawer.js';
 
@@ -11,6 +12,7 @@ const $controls = document.getElementById('controls');
 
 const ROUTES = [
   ['board', 'Board', board],
+  ['projects', 'Projects', projects],
   ['approvals', 'Approvals', approvals],
   ['channels', 'Channels', channels],
   ['leases', 'Leases', leases],
@@ -33,23 +35,15 @@ function renderControls() {
   const bad = state.conn !== 'live';
   clear($controls,
     h('div', { class: 'conn', title: 'Live connection to the broker' }, h('span', { class: 'dot ' + (bad ? 'bad' : 'done') }), connLabel),
-    h('div', { class: 'switch' + (state.master ? ' on' : ''), role: 'switch', tabindex: 0, 'aria-checked': String(!!state.master),
-      title: 'Off = nobody can delegate work',
-      onclick: toggleMaster, onkeydown: e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggleMaster(); } } },
-      h('span', { class: 'lab' }, 'Delegation', h('span', { class: 'sub' }, state.master ? 'On' : 'Off')),
-      h('span', { class: 'track' })),
     h('button', { class: state.paused ? 'paused-on' : '', title: 'Stops new spawns and aborts running workers',
       onclick: async () => { await act('pause.set', { paused: !state.paused }); await load.status(); renderControls(); } },
       icon(state.paused ? 'play' : 'pause', 14), state.paused ? 'Resume workers' : 'Pause all workers'));
-}
-async function toggleMaster() {
-  const on = !state.master; state.master = on; renderControls();
-  await act('master.set', { on }); await load.status(); renderControls();
 }
 
 // ---- live strip (top) -------------------------------------------------------
 const SUBS = {
   board: () => { const n = state.tasks.filter(t => t.state !== 'done').length; return n === 1 ? '1 open task' : `${n} open tasks`; },
+  projects: () => state.projects.length === 1 ? '1 registered' : `${state.projects.length} registered`,
   approvals: () => state.approvals.length ? `${state.approvals.length} waiting for you` : 'Nothing waiting',
   channels: () => 'What agents and the broker are saying',
   leases: () => `${state.leases.length} held`,
@@ -103,7 +97,7 @@ function fitAgents(row, more) {
 }
 window.addEventListener('resize', () => renderHeader());
 function agentChip(a) {
-  const tip = [`${a.id} (${a.kind})`, `state: ${a.state}`, a.role && `role: ${a.role}`, a.cwd, `tokens: ${tok(usageTokens(a))}`, a.task_id && 'task ' + a.task_id].filter(Boolean).join('\n');
+  const tip = [`${a.id} (${a.kind})`, `state: ${a.state}`, a.role && `role: ${a.role}`, a.project ? `project: ${a.project}` : 'in no project', a.cwd, `tokens: ${tok(usageTokens(a))}`, a.task_id && 'task ' + a.task_id].filter(Boolean).join('\n');
   return h('span', { class: 'agent-chip' + (a.task_id ? ' link' : ''), title: tip, onclick: () => a.task_id && openDrawer(a.task_id) },
     harnessMark(a.harness), h('span', { class: 'mono' }, a.id), h('span', { class: 'dot ' + a.state }),
     a.model && h('span', { class: 'm mono' }, a.model.split('/').pop()));

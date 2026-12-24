@@ -53,9 +53,10 @@ type Broker struct {
 	log     *log.Logger
 	st      *store.Store
 
-	cfg    *config.Config
-	cfgRaw string
-	cfgMod time.Time
+	cfg       *config.Config
+	cfgRaw    string
+	cfgMod    time.Time
+	cfgBroken bool // the file on disk has errors; cfg is the last good one
 
 	seq     int64
 	ring    []model.Event // recent events for wait/SSE
@@ -75,6 +76,9 @@ type Broker struct {
 	down      map[string]*model.ModelDown // model entry -> out of the rotation after a provider error (health.go)
 	probing   map[string]bool             // model entry -> a probe is running
 
+	places      map[string]place // folder -> where it really is (projects.go)
+	leasesSaved string           // the leases last written to the store; guarded by the lease manager's lock
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	bg     sync.WaitGroup // background runtime stops (managed.go); Close waits for them
@@ -92,7 +96,7 @@ func New(o Options) (*Broker, error) {
 		changed: make(chan struct{}), subs: map[chan model.Event]struct{}{},
 		agents: map[string]*agentRT{}, tasks: map[string]*model.Task{}, approvals: map[string]*approvalRT{},
 		questions: map[string]*model.Question{}, ruleHist: map[int][]time.Time{}, reserved: map[string]reservation{},
-		down: map[string]*model.ModelDown{}, probing: map[string]bool{},
+		down: map[string]*model.ModelDown{}, probing: map[string]bool{}, places: map[string]place{},
 		leases: lease.New(o.Config.LeaseResources()), ctx: ctx, cancel: cancel,
 	}
 	b.leases.OnPending = b.onLeasePending
@@ -110,6 +114,9 @@ func New(o Options) (*Broker, error) {
 	if err := b.load(); err != nil {
 		return nil, err
 	}
+	b.restoreLeases()
+	b.leases.OnChange = b.saveLeases
+	b.syncProjectsLocked() // nothing else runs yet
 	go b.loop()
 	go b.schedule() // tasks requeued by a restart
 	return b, nil
@@ -352,7 +359,7 @@ func (b *Broker) housekeep() {
 	for _, l := range b.leases.Expire() {
 		b.mu.Lock()
 		b.emit("lease.expired", l.Owner, "", "", l)
-		b.postLocked("ops", "agents.teams", fmt.Sprintf("lease %s on %s (%s) expired", l.ID, l.Resource, l.Owner))
+		b.postForLocked(l.Project, "ops", "agents.teams", fmt.Sprintf("lease %s on %s (%s) expired", l.ID, l.Resource, l.Owner))
 		b.mu.Unlock()
 	}
 	b.mu.Lock()

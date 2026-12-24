@@ -15,6 +15,7 @@ type Manager struct {
 	mu        sync.Mutex
 	cond      *sync.Cond
 	resources map[string]config.Resource
+	caps      map[string]map[string]int // project -> counted resource -> the most its leases may hold together
 	leases    map[string]*model.Lease
 	next      int
 	now       func() time.Time
@@ -22,6 +23,9 @@ type Manager struct {
 	// OnPending is called (on its own goroutine) when an exclusive request starts waiting
 	// (started) and when it stops, granted or not.
 	OnPending func(p model.PendingLease, started bool)
+	// OnChange is called with the last id given out and all leases whenever a lease is granted, changes
+	// or ends. The manager is locked meanwhile: it must not call back into it.
+	OnChange func(last int, leases []model.Lease)
 }
 
 func New(res map[string]config.Resource) *Manager {
@@ -36,6 +40,44 @@ func (m *Manager) SetResources(res map[string]config.Resource) {
 	m.resources = res
 	m.mu.Unlock()
 	m.cond.Broadcast()
+}
+
+// SetProjects swaps in the projects' caps and works out again which project each lease counts for:
+// projects come and go, and move to another folder. Requests that wait look again, so a raised cap
+// lets them through.
+func (m *Manager) SetProjects(caps map[string]map[string]int, projectOf func(model.Lease) string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.caps = caps
+	for _, l := range m.leases {
+		if !l.Auto {
+			l.Project = projectOf(*l)
+		}
+	}
+	m.changedLocked()
+	m.cond.Broadcast()
+}
+
+// Restore puts back the leases held before the broker restarted, under their old ids. last is the last
+// id that was given out then: no id is used twice.
+func (m *Manager) Restore(last int, leases []model.Lease) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.next = max(m.next, last)
+	for _, l := range leases {
+		m.leases[l.ID] = &l
+	}
+}
+
+func (m *Manager) changedLocked() {
+	if m.OnChange == nil {
+		return
+	}
+	all := make([]model.Lease, 0, len(m.leases))
+	for _, l := range m.leases {
+		all = append(all, *l)
+	}
+	m.OnChange(m.next, all)
 }
 
 type Request struct {
@@ -67,6 +109,11 @@ type Request struct {
 	// Task and Worker are notes carried on the lease: what it was taken for, and which subagent
 	// is using it. A lease with a Worker ends when that worker does.
 	Task, Worker string
+	// Project is whose cap the lease counts against ("" = no project's).
+	Project string
+	// Auto marks a lease the broker takes for a model's capacity. It counts for the machine and for no
+	// project: one worker on a local model would otherwise use up a small project's threads.
+	Auto bool
 }
 
 func (r Request) wantsExclusive(res config.Resource) bool {
@@ -118,6 +165,49 @@ func (m *Manager) usedLocked(name string) (used int, exclusiveHeld bool, holders
 	}
 	sort.Slice(holders, func(i, j int) bool { return holders[i].AcquiredAt.Before(holders[j].AcquiredAt) })
 	return
+}
+
+// projectUsedLocked is what a project's leases on a resource hold together.
+func (m *Manager) projectUsedLocked(project, resource string) int {
+	n := 0
+	for _, l := range m.leases {
+		if l.Project == project && l.Resource == resource {
+			n += l.Amount
+		}
+	}
+	return n
+}
+
+// capLocked is a project's cap on a resource; 0 = none.
+func (m *Manager) capLocked(project, resource string) int {
+	if project == "" {
+		return 0
+	}
+	return m.caps[project][resource]
+}
+
+// Left says what is left of a counted resource, for the machine and for project ("" = no project).
+// It is nil for a resource that is not counted.
+func (m *Manager) Left(resource, project string) *model.Available {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res, ok := m.resources[resource]
+	if !ok || res.Kind != "counted" {
+		return nil
+	}
+	used, _, _ := m.usedLocked(resource) // what ran out is left to Expire, which reports it
+	total := max(res.Total-res.Reserved, 0)
+	a := &model.Available{Machine: model.MachineRoom{Total: total, Used: used, Free: max(total-used, 0)}}
+	a.Free = a.Machine.Free
+	if project != "" {
+		p := &model.ProjectRoom{Name: project, Cap: m.capLocked(project, resource), Used: m.projectUsedLocked(project, resource), Free: a.Free}
+		if p.Cap > 0 {
+			p.Free = max(p.Cap-p.Used, 0)
+			a.Free = min(a.Free, p.Free)
+		}
+		a.Project = p
+	}
+	return a
 }
 
 // tryLocked returns the granted amount (0 = not now).
@@ -175,28 +265,31 @@ func (m *Manager) tryLocked(r Request, since time.Time) (int, error) {
 		if res.Kind == "exclusive" {
 			return 1, nil
 		}
-		free := res.Total - res.Reserved
-		if free <= 0 {
-			return 0, nil
+		free := res.Total - res.Reserved // exclusive on a counted resource takes all that is free
+		if c := m.capLocked(r.Project, r.Resource); c > 0 {
+			free = min(free, c) // nobody else may use it meanwhile, but the project still keeps to its cap
 		}
-		return free, nil // exclusive on a counted resource takes all that is free
+		return max(free, 0), nil
 	}
 	free := res.Total - res.Reserved - used
-	amt := r.Amount
-	if amt <= 0 {
-		amt = 1
-	}
-	min := r.Min
-	if min <= 0 || min > amt {
-		min = amt
+	amt := max(r.Amount, 1)
+	least := r.Min
+	if least <= 0 || least > amt {
+		least = amt
 	}
 	if amt > res.Total-res.Reserved {
 		return 0, fmt.Errorf("%s: asked for %d but only %d exist (total %d, reserved %d)", r.Resource, amt, res.Total-res.Reserved, res.Total, res.Reserved)
 	}
+	if c := m.capLocked(r.Project, r.Resource); c > 0 {
+		if least > c {
+			return 0, fmt.Errorf("%s: asked for %d but project %s is capped at %d for all its sessions together", r.Resource, least, r.Project, c)
+		}
+		free = min(free, c-m.projectUsedLocked(r.Project, r.Resource))
+	}
 	if free >= amt {
 		return amt, nil
 	}
-	if free >= min {
+	if free >= least {
 		return free, nil
 	}
 	return 0, nil
@@ -243,10 +336,12 @@ func (m *Manager) Acquire(r Request) (*model.Lease, []model.Lease, error) {
 			now := m.now()
 			l := &model.Lease{ID: fmt.Sprintf("l-%d", m.next), Resource: r.Resource, Amount: amt,
 				Exclusive: r.Exclusive || m.resources[r.Resource].Kind == "exclusive", Owner: r.Owner, Reason: r.Reason,
-				Task: r.Task, Worker: r.Worker,
+				Task: r.Task, Worker: r.Worker, Project: r.Project, Auto: r.Auto,
 				Key: r.Key, Slots: r.Slots, Share: r.Share, AcquiredAt: now, ExpiresAt: now.Add(r.TTL)}
 			m.leases[l.ID] = l
-			return l, nil, nil
+			m.changedLocked()
+			c := *l
+			return &c, nil, nil
 		}
 		if r.Wait <= 0 || !m.now().Before(deadline) {
 			_, _, holders := m.usedLocked(r.Resource)
@@ -299,17 +394,33 @@ func (m *Manager) ExclusiveHolder(resource string) (model.Lease, bool) {
 	return model.Lease{}, false
 }
 
-func (m *Manager) Renew(id string, ttl time.Duration) (*model.Lease, error) {
-	if ttl <= 0 {
-		ttl = 15 * time.Minute
-	}
+// Renew extends a lease by ttl from now (0 = 15 minutes). With an amount it lowers what the lease holds,
+// which gives part of it back without letting go of the rest; the expiry then only changes when ttl is
+// given too. More than it holds takes a new lease.
+func (m *Manager) Renew(id string, ttl time.Duration, amount int) (*model.Lease, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l, ok := m.leases[id]
 	if !ok {
 		return nil, fmt.Errorf("no lease %s (expired or released)", id)
 	}
-	l.ExpiresAt = m.now().Add(ttl)
+	if amount > 0 && amount != l.Amount {
+		if l.Exclusive {
+			return nil, fmt.Errorf("lease %s holds all of %s: release it instead", id, l.Resource)
+		}
+		if amount > l.Amount {
+			return nil, fmt.Errorf("lease %s holds %d: renewing can only lower that, acquire another lease for more", id, l.Amount)
+		}
+		l.Amount = amount
+		m.cond.Broadcast()
+	}
+	if ttl <= 0 && amount <= 0 {
+		ttl = 15 * time.Minute
+	}
+	if ttl > 0 {
+		l.ExpiresAt = m.now().Add(ttl)
+	}
+	m.changedLocked()
 	c := *l
 	return &c, nil
 }
@@ -329,6 +440,7 @@ func (m *Manager) Release(id string) (model.Lease, bool) {
 	l, ok := m.leases[id]
 	if ok {
 		delete(m.leases, id)
+		m.changedLocked()
 	}
 	m.mu.Unlock()
 	m.cond.Broadcast()
@@ -349,6 +461,9 @@ func (m *Manager) ReleaseFor(id string) []model.Lease {
 			delete(m.leases, lid)
 		}
 	}
+	if len(out) > 0 {
+		m.changedLocked()
+	}
 	m.mu.Unlock()
 	m.cond.Broadcast()
 	return out
@@ -362,6 +477,9 @@ func (m *Manager) expireLocked() []model.Lease {
 			out = append(out, *l)
 			delete(m.leases, id)
 		}
+	}
+	if len(out) > 0 {
+		m.changedLocked()
 	}
 	return out
 }
