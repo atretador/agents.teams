@@ -31,6 +31,7 @@ type Config struct {
 	Projects   map[string]Project    `toml:"projects" json:"projects"` // project registry, keyed by name
 	Retention  Retention             `toml:"retention" json:"retention"`
 	Notify     Notify                `toml:"notify" json:"notify"`
+	Messaging  Messaging             `toml:"messaging" json:"messaging"`
 	Workers    Workers               `toml:"workers" json:"workers"`
 	Discovered map[string]ProvInfo   `toml:"-" json:"discovered,omitempty"`              // providers found in pi's models.json, read-only
 	Installed  map[string]bool       `toml:"-" json:"installed,omitempty"`               // harness -> its binary is on PATH, read-only
@@ -143,6 +144,13 @@ type Retention struct {
 type Notify struct {
 	Desktop    bool   `toml:"desktop" json:"desktop"`
 	AgentsAway string `toml:"agents_away" json:"agents_away"` // never | always
+}
+
+// Messaging is about reaching the sessions the user has open. opencode and pi sessions can always be woken.
+type Messaging struct {
+	// TypeIntoTerminals wakes a Claude Code or Codex session that is not waiting on its inbox by typing
+	// "call at_inbox" into its tmux pane. Off by default: it types where the user types.
+	TypeIntoTerminals bool `toml:"type_into_terminals" json:"type_into_terminals"`
 }
 
 type Workers struct {

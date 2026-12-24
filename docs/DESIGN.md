@@ -69,15 +69,25 @@ done | failed`), and who it reports to.
 | Harness | Worker (driven by the broker) | Client (calls the broker) | Pushing a message into a session the user is using |
 |---|---|---|---|
 | pi | `pi --mode rpc`: `prompt`, `steer`, `follow_up`, `abort`, events, `extension_ui_request` | pi extension registering `at_*` tools | Extension: `pi.sendMessage(…, {deliverAs: "steer" or "followUp"})` |
-| opencode | `opencode run --standalone --format json --session <id>`, one process per turn (the server API is experimental and its permissions are server-wide); permissions are explicit allow/deny | Native MCP (`agents-teams mcp`) | Through the server API |
-| Codex | `codex exec --json`, then `codex exec resume <thread>`, one process per turn; settings (sandbox, approval `never`, MCP server, developer instructions) are `-c` overrides | Native MCP (`agents-teams mcp`) | Through the inbox |
-| Claude Code | `claude -p --input-format stream-json --output-format stream-json`, `--resume <id>` | MCP + skill | Not possible directly: the session runs `agents-teams wait --me` in the background, and it exits when mail arrives |
+| opencode | `opencode run --standalone --format json --session <id>`, one process per turn (the server API is experimental and its permissions are server-wide); permissions are explicit allow/deny | Native MCP (`agents-teams mcp`); the calling session is in each request's `_meta` | A prompt through the background service's API |
+| Codex | `codex exec --json`, then `codex exec resume <thread>`, one process per turn; settings (sandbox, approval `never`, MCP server, developer instructions) are `-c` overrides | Native MCP (`agents-teams mcp`) | Typed into its tmux pane (opt-in), else the inbox |
+| Claude Code | `claude -p --input-format stream-json --output-format stream-json`, `--resume <id>` | MCP + skill | Typed into its tmux pane (opt-in); else the session runs `agents-teams wait` in the background, which exits when mail arrives |
 | ACP (later) | Generic adapter for other ACP agents | — | — |
 
 How a message is delivered to a worker:
 - **idle:** start a new prompt.
 - **working:** pi gets a `follow_up`, or a `steer` if the message is marked
   urgent. opencode, Codex and Claude get it queued until the turn ends.
+
+How something addressed to a session the user has open is delivered (`internal/broker/wake.go`):
+- It always lands in the session's inbox. A session that is not waiting on it is woken with one
+  line saying what is there and from whom. The line never quotes the message: what another agent
+  wrote reaches a session as the result of its own `at_inbox` call, so it cannot pass for the user.
+- One wake covers everything that arrives until the session reads its inbox.
+- Typing into a terminal needs `messaging.type_into_terminals`, an empty prompt, and no open dialog;
+  otherwise it is tried again for 15 minutes and the user is notified once.
+- opencode runs all sessions in one background process, so an agent there is a session, not a process. A
+  subagent's session counts as its parent's.
 
 ## 4. Tools (MCP, and the same set in the pi extension)
 

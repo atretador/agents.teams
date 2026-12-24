@@ -43,7 +43,7 @@ function agentChip(id, p) {
     const r = state.config?.resources?.[res];
     return r?.kind === 'counted' ? `${n} ${r.unit || res}` : res;
   }).join(', ');
-  return h('span', { class: 'agent-chip', title: [a.id, a.state, a.role && 'role: ' + a.role, a.cwd, what ? 'leases ' + what : 'leases nothing'].filter(Boolean).join('\n') },
+  return h('span', { class: 'agent-chip', title: [a.id, a.name, a.state, a.role && 'role: ' + a.role, a.cwd, what ? 'leases ' + what : 'leases nothing'].filter(Boolean).join('\n') },
     harnessMark(a.harness), h('span', { class: 'mono' }, a.id), h('span', { class: 'dot ' + a.state }), what && h('b', null, what));
 }
 

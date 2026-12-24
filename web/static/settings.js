@@ -6,7 +6,7 @@ const PROFILES = ['read-only', 'read-web', 'shell', 'edit-worktree', 'full'];
 const CLASSES = ['local', 'cloud', 'claude'];
 const VERBS = ['delegate', 'create_task', 'message', 'ask_user'];
 const SAVE_PATHS = ['policy.ask_timeout', 'policy.max_depth', 'policy.max_hops', 'policy.rules', 'classes', 'limits', 'harnesses', 'providers', 'brokers', 'models', 'roles', 'grants',
-  'guidance', 'resources', 'retention', 'notify', 'workers'];
+  'guidance', 'resources', 'retention', 'notify', 'messaging', 'workers'];
 const get = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
 
 function normalize(c) {
@@ -576,6 +576,10 @@ function limits() {
     h('div', { class: 'panel' },
       field('Desktop', h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!draft.notify.desktop, onchange: e => { draft.notify.desktop = e.target.checked; bump(); } }), 'notify-send on approval requests')),
       field('Agents Away', sel(draft.notify, 'agents_away', ['never', 'always']), 'Push approvals to the phone')),
+    h('h2', null, 'Messages to your sessions'),
+    h('div', { class: 'panel' },
+      field('Terminals', h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!draft.messaging?.type_into_terminals, onchange: e => { (draft.messaging ||= {}).type_into_terminals = e.target.checked; bump(); } }), 'wake Claude Code and Codex sessions by typing into their tmux pane'),
+        'Types “call at_inbox” when mail arrives and the prompt is empty. opencode and pi sessions are always woken, without this.')),
     h('h2', null, 'Workers'),
     h('div', { class: 'panel' }, field('Idle timeout', text(draft.workers, 'idle_timeout', { style: { width: '90px' } })),
       field('Worktree root', text(draft.workers, 'worktree_root')), field('Claude model', text(draft.workers, 'claude_model'))));

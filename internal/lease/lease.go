@@ -507,6 +507,18 @@ func (m *Manager) HeldByOther(resource, owner string) bool {
 	return false
 }
 
+// Holds reports whether owner has any lease.
+func (m *Manager) Holds(owner string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.leases {
+		if l.Owner == owner {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) Status() ([]model.Resource, []model.Lease) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

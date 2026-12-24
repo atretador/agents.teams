@@ -97,7 +97,7 @@ function fitAgents(row, more) {
 }
 window.addEventListener('resize', () => renderHeader());
 function agentChip(a) {
-  const tip = [`${a.id} (${a.kind})`, `state: ${a.state}`, a.role && `role: ${a.role}`, a.project ? `project: ${a.project}` : 'in no project', a.cwd, `tokens: ${tok(usageTokens(a))}`, a.task_id && 'task ' + a.task_id].filter(Boolean).join('\n');
+  const tip = [`${a.id} (${a.kind})`, a.name && `session: ${a.name}`, `state: ${a.state}`, a.role && `role: ${a.role}`, a.project ? `project: ${a.project}` : 'in no project', a.cwd, `tokens: ${tok(usageTokens(a))}`, a.task_id && 'task ' + a.task_id].filter(Boolean).join('\n');
   return h('span', { class: 'agent-chip' + (a.task_id ? ' link' : ''), title: tip, onclick: () => a.task_id && openDrawer(a.task_id) },
     harnessMark(a.harness), h('span', { class: 'mono' }, a.id), h('span', { class: 'dot ' + a.state }),
     a.model && h('span', { class: 'm mono' }, a.model.split('/').pop()));

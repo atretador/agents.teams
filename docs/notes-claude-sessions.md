@@ -20,6 +20,9 @@ happened, why, and a suggested change. Items 1, 2, 3 and 4 are fixed in the code
 4. **Budget too short for build-and-run work.** `implementer-light` had 45 minutes and 60 turns; raised to 120 and 120
    in the config (a config value, not code).
 
+   Fixed 2026-12-24 as well: **several opencode sessions were one agent.** opencode hosts all sessions in one process and
+   the broker told sessions apart by pid, so messages for one could not be addressed. Sessions now register by session id.
+
 ## Open
 
 5. **Tasks started from the CLI inside a Claude session belong to the user, not the session.** `agents-teams delegate`
@@ -31,7 +34,7 @@ happened, why, and a suggested change. Items 1, 2, 3 and 4 are fixed in the code
 6. **`wait` returns on every tool event.** `agents-teams wait --ids <task-or-agent>` wakes on each `agent.tool`
    event, so it cannot be used to wait for completion in one call. Suggestion: `wait --task t-5 --until done|needs_user|failed`
    that blocks until the task reaches one of those states and prints the result.
-7. **Claude sessions only get messages while a background `wait --agent <id>` is running.** There is no push. The
+7. **Claude sessions only get messages while a background `wait --agent <id>` is running** (unless `messaging.type_into_terminals` is on, 2026-12-24). There is no push. The
    delegate result should say so, and `at_guide` / the skill should tell a session to start the background wait
    straight after its first delegation. Suggestion: `poke` the session's tmux pane automatically for task results
    (opt-in), since `poke` already exists.

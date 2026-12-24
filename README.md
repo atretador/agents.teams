@@ -138,6 +138,30 @@ and stops the runtime. API keys are stored per
 broker in `~/.config/agents-teams/brokers/<name>.key` (mode 0600), never in
 `config.toml` and never sent back to the dashboard.
 
+## Messages between your sessions
+
+Any session you have open can message any other, whatever harness it runs in and also
+when both are in the same folder: `at_send` takes an agent id, a session's name or its
+session id. The message waits in the recipient's inbox and the recipient is told to look:
+
+| Recipient | How it is told |
+|---|---|
+| opencode | a prompt through opencode's background service |
+| pi | the pi extension puts it into the session |
+| Claude Code, Codex | one line typed into its tmux pane, if you allow it; else when its background `agents-teams wait` returns, or at its next `at_inbox` |
+
+Typing into terminals is off by default. Turn it on under Settings → Limits &
+resources, or:
+
+```toml
+[messaging]
+type_into_terminals = true
+```
+
+It only types when the prompt is empty and no dialog is open. What it types says who
+wrote, never what: the text itself is read with `at_inbox`, so another agent's words do
+not look like yours.
+
 ## Leases: budgeting the machine
 
 The problem this exists for: several agent sessions work on the same machine at
@@ -307,7 +331,8 @@ Run a sandboxed broker without touching your real setup:
   reach that session. Use the MCP tools, or pass `--agent`.
 - **`agents-teams wait`** wakes on every tool event; it cannot yet block until a
   task finishes. Claude sessions get messages only while a background
-  `wait --agent <id>` runs (or via `poke`).
+  `wait --agent <id>` runs, unless you let the broker type into terminals
+  ([Messages](#messages-between-your-sessions)).
 - **A worker killed by an engine restart** can end its task as `completed` with
   a half-written answer; there is no `interrupted` state yet.
 
@@ -322,5 +347,5 @@ Run a sandboxed broker without touching your real setup:
   `workspace-write` sandbox, and the tester role's guidance is what keeps it
   from editing source. Your `~/.codex/config.toml` is still loaded (auth, model
   providers).
-- **Attached Claude Code sessions** can't be interrupted from outside. Messages
-  wait in the inbox until the session's background `wait` wakes it.
+- **Private opencode servers** (`opencode --standalone`): their sessions are told
+  apart, but cannot be woken; they see messages when they next look.

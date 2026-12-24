@@ -26,6 +26,13 @@ func New(socket, agent string) *Client {
 	}}}
 }
 
+// As returns a client for the same broker that speaks for agent.
+func (c *Client) As(agent string) *Client {
+	d := *c
+	d.Agent = agent
+	return &d
+}
+
 type RPCError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`

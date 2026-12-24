@@ -22,8 +22,10 @@ type SendParams struct {
 
 type SendResult struct {
 	MessageID string `json:"message_id"`
-	Delivered bool   `json:"delivered"`
-	// Note explains a delivery that will not be seen soon (the recipient is not waiting on its inbox).
+	Delivered bool   `json:"delivered"`     // it gets there by itself; false: only when the recipient next looks at its inbox
+	To        string `json:"to,omitempty"`  // the agent id, when `to` was a session's name or id
+	Via       string `json:"via,omitempty"` // how it reaches the agent: worker | listening | opencode | terminal | inbox
+	// Note says when the recipient will see it.
 	Note string `json:"note,omitempty"`
 }
 
@@ -50,10 +52,11 @@ func (b *Broker) Send(callerID string, p SendParams) (SendResult, error) {
 	from := caller.ID
 	var target *agentRT
 	if p.To != "user" {
-		target = b.agents[p.To]
-		if target == nil || target.State == "exited" {
-			return SendResult{}, errf("not_found", "no live agent %q", p.To)
+		var err error
+		if target, err = b.findLocked(p.To); err != nil {
+			return SendResult{}, err
 		}
+		p.To = target.ID
 	}
 	d := policy.Evaluate(b.cfg.Policy.Rules, policy.Request{Caller: caller, Verb: "message", To: p.To})
 	if d.Action == "deny" {
@@ -63,7 +66,7 @@ func (b *Broker) Send(callerID string, p SendParams) (SendResult, error) {
 	hops := 0
 	if from != "user" && p.To != "user" {
 		hops = 1
-		if src := b.agents[from]; src != nil {
+		if src := b.agents[from]; src != nil && time.Since(src.lastHopAt) < hopMemory {
 			hops = src.lastHops + 1
 		}
 		if hops > b.cfg.Policy.MaxHops {
@@ -72,7 +75,7 @@ func (b *Broker) Send(callerID string, p SendParams) (SendResult, error) {
 		}
 	}
 	if target != nil {
-		target.lastHops = hops
+		target.lastHops, target.lastHopAt = hops, time.Now()
 	}
 	if src := b.agents[from]; src != nil && p.To == "user" {
 		src.lastHops = 0
@@ -93,10 +96,19 @@ func (b *Broker) Send(callerID string, p SendParams) (SendResult, error) {
 		}
 	}
 	res := SendResult{MessageID: id, Delivered: delivered}
-	if target != nil && target.Kind == "attached" && !target.listeningLocked() {
-		res.Note = fmt.Sprintf("%s is not waiting on its inbox: Claude sessions have no push, so it only sees this at its next at_inbox or when the user prompts it. The user was notified; `agents-teams poke %s <text>` types it into the session's tmux pane.", target.ID, target.ID)
-		if from != "user" {
-			go b.notifyUser(fmt.Sprintf("%s has a message from %s but is not listening", target.ID, from), truncate(p.Text, 120))
+	if target != nil {
+		res.To, res.Via = target.ID, b.reachLocked(target)
+		if target.Kind == "attached" {
+			res.Delivered = res.Via != reachInbox
+		}
+		switch res.Via {
+		case reachOpencode, reachTerminal:
+			res.Note = target.ID + " is being told to read its inbox. A reply reaches yours; do not wait or poll for it unless you need it to go on."
+		case reachInbox:
+			res.Note = fmt.Sprintf("%s is not waiting on its inbox and cannot be woken from here, so it only sees this at its next at_inbox or when the user prompts it. The user was notified; `agents-teams poke %s <text>` types into the session's tmux pane.", target.ID, target.ID)
+			if from != "user" {
+				go b.notifyUser(fmt.Sprintf("%s has a message from %s but is not listening", target.ID, from), truncate(p.Text, 120))
+			}
 		}
 	}
 	return res, nil
@@ -241,8 +253,10 @@ func (b *Broker) Ask(callerID string, p AskParams) (string, error) {
 	verb := "message"
 	if p.To == "user" {
 		verb = "ask_user"
-	} else if t := b.agents[p.To]; t == nil || t.State == "exited" {
-		return "", errf("not_found", "no live agent %q", p.To)
+	} else if t, err := b.findLocked(p.To); err != nil {
+		return "", err
+	} else {
+		p.To = t.ID
 	}
 	if d := policy.Evaluate(b.cfg.Policy.Rules, policy.Request{Caller: caller, Verb: verb, To: p.To}); d.Action == "deny" {
 		return "", errf("denied", "%s", ruleReason(d))
@@ -463,6 +477,9 @@ func (b *Broker) Agents(all bool) []model.Agent {
 		if all || a.State != "exited" {
 			ag := a.Agent
 			ag.Listening = a.Kind == "attached" && a.State != "exited" && a.listeningLocked()
+			if a.State != "exited" {
+				ag.Reach = b.reachLocked(a)
+			}
 			ag.Project = b.projectOfLocked(a)
 			out = append(out, ag)
 		}

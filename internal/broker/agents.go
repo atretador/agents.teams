@@ -30,12 +30,19 @@ type agentRT struct {
 	worker      adapter.Worker
 	outbox      chan delivery
 	inboxCursor int64
-	lastHops    int // hop count of the last agent→agent message this agent received
+	lastHops    int // hop count of the last agent→agent message this agent received, at lastHopAt
+	lastHopAt   time.Time
 	busy        bool
 	// Time budget: "" running, "status" interrupted and asked for a status (reportAsked), "extend" the
 	// requester was asked (extQID) whether it may continue.
-	waiters      int       // waits running for this agent
-	lastWaitEnd  time.Time // when its last wait returned
+	waiters     int       // waits running for this agent
+	lastWaitEnd time.Time // when its last wait returned
+	// Waking an attached session (see wake.go)
+	wakeSeq      int64     // the latest event it should read
+	wakeSteer    bool      // one of them asked to steer
+	waking       bool      // a wakeLoop runs for it
+	wokenSeq     int64     // what it was last told about, at wokenAt
+	wokenAt      time.Time //
 	budgetPhase  string
 	reportAsked  time.Time
 	extQID       string
@@ -64,6 +71,9 @@ func (b *Broker) Caller(id string) (policy.Caller, error) {
 	if !ok || a.State == "exited" {
 		return policy.Caller{}, errf("not_found", "unknown or exited agent %q (register first)", id)
 	}
+	if a.Kind == "attached" {
+		a.lastActive = time.Now()
+	}
 	return policy.Caller{ID: a.ID, Kind: a.Kind, Harness: a.Harness, Project: a.Cwd}, nil
 }
 
@@ -80,6 +90,9 @@ type RegisterParams struct {
 	Pid     int    `json:"pid"`
 	Name    string `json:"name"`
 	Model   string `json:"model"`
+	// Session is the harness's own id of the session. opencode hosts every session in one process, so
+	// there the pid does not tell them apart.
+	Session string `json:"session"`
 }
 
 func (b *Broker) Register(p RegisterParams) (string, error) {
@@ -88,19 +101,45 @@ func (b *Broker) Register(p RegisterParams) (string, error) {
 	default:
 		return "", errf("bad_request", "harness must be claude, pi, opencode or codex")
 	}
+	if p.Harness == "opencode" && p.Session != "" {
+		p = b.ocSession(p)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.attachLocked(p).ID, nil
+}
+
+// attachLocked returns the agent of a session: the one it has, also when it left the board, or a new one.
+func (b *Broker) attachLocked(p RegisterParams) *agentRT {
 	for _, a := range b.agents {
-		if a.Kind == "attached" && a.State != "exited" && p.Pid > 0 && a.Pid == p.Pid && a.Harness == p.Harness {
-			if p.Model != "" && p.Model != a.Model {
-				b.setModelLocked(a, p.Model)
-			}
-			return a.ID, nil
+		if a.Kind != "attached" || a.Harness != p.Harness {
+			continue
 		}
+		if p.Session != "" {
+			if a.Session != p.Session {
+				continue
+			}
+			back := a.State == "exited"
+			moved := a.Pid != p.Pid || a.Cwd != p.Cwd
+			a.Pid, a.Cwd, a.Name, a.lastActive = p.Pid, p.Cwd, firstNonEmpty(p.Name, a.Name), time.Now()
+			if back {
+				a.State, a.ExitedAt, a.ExitNote, a.inboxCursor = "idle", time.Time{}, "", b.seq
+				b.emit("agent.registered", a.ID, "", "", a.Agent)
+			}
+			if back || moved {
+				b.saveAgent(a)
+			}
+		} else if a.State == "exited" || a.Session != "" || p.Pid <= 0 || a.Pid != p.Pid || (p.Harness == "opencode" && a.Cwd != p.Cwd) {
+			continue
+		}
+		if p.Model != "" && p.Model != a.Model {
+			b.setModelLocked(a, p.Model)
+		}
+		return a
 	}
 	id := b.nextID(p.Harness)
 	a := &agentRT{Agent: model.Agent{ID: id, Kind: "attached", Harness: p.Harness, Model: p.Model, Cwd: p.Cwd, Pid: p.Pid,
-		Name: p.Name, State: "idle", StartedAt: time.Now()}, lastActive: time.Now()}
+		Name: p.Name, Session: p.Session, State: "idle", StartedAt: time.Now()}, lastActive: time.Now()}
 	a.modelEntry = p.Harness + ":" + p.Model
 	a.Class = b.classOf(a.modelEntry)
 	a.inboxCursor = b.seq
@@ -108,7 +147,7 @@ func (b *Broker) Register(p RegisterParams) (string, error) {
 	b.saveAgent(a)
 	b.emit("agent.registered", id, "", "", a.Agent)
 	b.syncModelLeasesLocked(a)
-	return id, nil
+	return a
 }
 
 func (b *Broker) Unregister(id string) {

@@ -18,6 +18,7 @@ import (
 	"github.com/atretador/agents.teams/internal/config"
 	"github.com/atretador/agents.teams/internal/lease"
 	"github.com/atretador/agents.teams/internal/model"
+	"github.com/atretador/agents.teams/internal/ocserver"
 	"github.com/atretador/agents.teams/internal/policy"
 	"github.com/atretador/agents.teams/internal/store"
 )
@@ -76,6 +77,10 @@ type Broker struct {
 	down      map[string]*model.ModelDown // model entry -> out of the rotation after a provider error (health.go)
 	probing   map[string]bool             // model entry -> a probe is running
 
+	oc       *ocserver.Server   // opencode's background service, nil when it is not running (wake.go)
+	ocRecent []ocserver.Session // its latest sessions
+	wake     waker
+
 	places      map[string]place // folder -> where it really is (projects.go)
 	leasesSaved string           // the leases last written to the store; guarded by the lease manager's lock
 
@@ -96,7 +101,7 @@ func New(o Options) (*Broker, error) {
 		changed: make(chan struct{}), subs: map[chan model.Event]struct{}{},
 		agents: map[string]*agentRT{}, tasks: map[string]*model.Task{}, approvals: map[string]*approvalRT{},
 		questions: map[string]*model.Question{}, ruleHist: map[int][]time.Time{}, reserved: map[string]reservation{},
-		down: map[string]*model.ModelDown{}, probing: map[string]bool{}, places: map[string]place{},
+		down: map[string]*model.ModelDown{}, probing: map[string]bool{}, places: map[string]place{}, wake: newWaker(),
 		leases: lease.New(o.Config.LeaseResources()), ctx: ctx, cancel: cancel,
 	}
 	b.leases.OnPending = b.onLeasePending
@@ -118,6 +123,7 @@ func New(o Options) (*Broker, error) {
 	b.leases.OnChange = b.saveLeases
 	b.syncProjectsLocked() // nothing else runs yet
 	go b.loop()
+	go b.watchSessions()
 	go b.schedule() // tasks requeued by a restart
 	return b, nil
 }
@@ -155,7 +161,13 @@ func (b *Broker) load() error {
 		}
 		// An attached session whose process outlived the broker keeps its id: its MCP shim or
 		// extension registered once and would otherwise be told "unknown agent" on every call.
-		if a.Kind == "attached" && a.State != "exited" && a.Pid > 0 && pidAlive(a.Pid) {
+		// An opencode session outlives its process, so it also keeps its id while it is not on the board.
+		live := a.State != "exited" && a.Pid > 0 && pidAlive(a.Pid)
+		keep := a.Session != "" && now.Sub(a.ExitedAt) < 30*24*time.Hour
+		if a.Kind == "attached" && (live || keep || a.State != "exited" && a.Session != "") {
+			if !live && a.State != "exited" {
+				a.State, a.ExitedAt, a.ExitNote = "exited", now, "process exited"
+			}
 			rt := &agentRT{Agent: a, lastActive: now, inboxCursor: b.seq}
 			rt.modelEntry = a.Harness + ":" + a.Model
 			rt.Class = b.classOf(rt.modelEntry)
@@ -255,6 +267,7 @@ func (b *Broker) emit(typ, agent, task, to string, data any) model.Event {
 	}
 	close(b.changed)
 	b.changed = make(chan struct{})
+	b.noteForInboxLocked(e)
 	for ch := range b.subs {
 		select {
 		case ch <- e:
@@ -334,6 +347,18 @@ func (b *Broker) saveAgent(a *agentRT) {
 	}
 }
 
+// watchSessions keeps the list of the user's sessions fresh.
+func (b *Broker) watchSessions() {
+	for {
+		b.refreshSessions()
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-time.After(20 * time.Second):
+		}
+	}
+}
+
 // loop runs periodic housekeeping.
 func (b *Broker) loop() {
 	tick := time.NewTicker(3 * time.Second)
@@ -373,6 +398,8 @@ func (b *Broker) housekeep() {
 		case "attached":
 			if a.Pid > 0 && !pidAlive(a.Pid) {
 				b.agentGoneLocked(a, "process exited")
+			} else if a.Session != "" && now.Sub(a.lastActive) > quietSession && !b.leases.Holds(a.ID) {
+				b.agentGoneLocked(a, "quiet") // its process says nothing about it: opencode hosts all sessions in one
 			}
 		case "spawned":
 			t := b.tasks[a.TaskID]

@@ -272,7 +272,9 @@ func (b *Broker) Guide(callerID string) (model.Guide, error) {
 			g.LeasesHint += fmt.Sprintf(" All sessions of %s together may lease %d %s%s.", g.Project.Name, g.Project.Caps[res], res, b.capUseLocked(g.Project.Name, res))
 		}
 	}
-	if caller.Harness == "claude" && caller.Kind == "attached" {
+	if a := b.agents[caller.ID]; a != nil && (b.reachLocked(a) == reachOpencode || b.reachLocked(a) == reachTerminal) {
+		g.HowToWait = "When results, messages or questions arrive you are told so with a message; then call at_inbox. You can end your turn meanwhile: no need to wait or poll."
+	} else if caller.Harness == "claude" && caller.Kind == "attached" {
 		g.HowToWait = fmt.Sprintf("To be woken when results or questions arrive, run as a background Bash command: agents-teams wait --agent %s --timeout 600 — it exits when something lands in your inbox; then call at_inbox.", caller.ID)
 	}
 	return g, nil
@@ -291,6 +293,7 @@ type Status struct {
 	You       string            `json:"you"`
 	Seq       int64             `json:"seq"`
 	Down      []model.ModelDown `json:"models_down"` // models out of the rotation after a provider error
+	Others    []OtherSession    `json:"other_sessions,omitempty"`
 	DBBytes   int64             `json:"db_bytes"`
 }
 
@@ -308,6 +311,7 @@ func (b *Broker) Status(callerID string) Status {
 	b.mu.Lock()
 	s.Paused, s.Seq = b.paused, b.seq
 	s.Down = b.modelsDownLocked()
+	s.Others = b.otherSessionsLocked()
 	s.Projects = b.projectsLocked().Projects
 	b.mu.Unlock()
 	return s

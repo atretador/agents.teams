@@ -35,9 +35,11 @@ type Agent struct {
 	Usage     Usage     `json:"usage"`
 	Turns     int       `json:"turns"`
 	// Listening: an attached agent has a wait running (or ended one moments ago), so a message
-	// sent to it wakes it. Claude sessions have no push: without a wait it only sees its inbox on
-	// its next turn. Filled in by Agents(); not stored.
+	// sent to it wakes it. Filled in by Agents(); not stored.
 	Listening bool `json:"listening,omitempty"`
+	// Reach is how a message gets to it: worker | listening | opencode | terminal | inbox (it only sees
+	// it when it next looks). Filled in by Agents(); not stored.
+	Reach string `json:"reach,omitempty"`
 }
 
 type Budget struct {

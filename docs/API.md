@@ -30,7 +30,7 @@ how to register one; then the call can be repeated.
 
 | Method | Params | Result |
 |---|---|---|
-| `register` | `{harness: "claude"\|"pi"\|"opencode"\|"codex", cwd, pid, name?, model?}` | `{agent_id}` — an attached participant. Liveness is tracked by `pid`. Re-registering the same pid returns the same id. |
+| `register` | `{harness: "claude"\|"pi"\|"opencode"\|"codex", cwd, pid, name?, model?, session?}` | `{agent_id}` — an attached participant. Liveness is tracked by `pid`. Re-registering the same pid returns the same id. `session` is the harness's own session id, for harnesses that host several sessions in one process (opencode): then it is what identifies the agent, it keeps its id across restarts, and it leaves the board after 12 quiet hours without a lease. |
 | `unregister` | `{}` | `{}` |
 | `activity` | `{state: "working"\|"idle", model?}` | `{}` — an attached session reports when it runs a turn (and model switches), so its model's capacity counts it (`models.*.attached`). The pi extension sends it; Claude Code and opencode sessions don't. |
 | `agents.list` | `{all?: bool}` | `{agents: [Agent]}` (live only unless `all`) |
@@ -57,7 +57,7 @@ none belongs to the project it registered or joined itself. Agents need a projec
 | Method | Params | Result |
 |---|---|---|
 | `guide` | `{}` | `Guide` (see types). Only the caller's granted roles are included. |
-| `status` | `{}` | `{agents: [Agent], tasks: [Task] (not done), leases: [Lease], resources: [Resource], approvals: [Approval] (pending), ops: [Post] (last 10), projects: [Project], paused: bool, models_down: [ModelDown]}` |
+| `status` | `{}` | `{agents: [Agent], tasks: [Task] (not done), leases: [Lease], resources: [Resource], approvals: [Approval] (pending), ops: [Post] (last 10), projects: [Project], paused: bool, models_down: [ModelDown], other_sessions?: [{harness, session, name, cwd, updated_at}]}` — `other_sessions` are opencode sessions of the last 12 hours that have no agent id yet; a message to one gives it one |
 | `models.down` | `{}` | `{models_down: [ModelDown]}` — models out of the rotation after a provider error |
 
 ### Delegation & messaging
@@ -65,7 +65,7 @@ none belongs to the project it registered or joined itself. Agents need a projec
 | Method | Params | Result |
 |---|---|---|
 | `delegate` | `{role?, to?, task, title?, project_dir?, queue?: bool, resume?: task id}` — exactly one of `role` (a granted role) or `to` (a live agent id) | `{task_id, state, agent_id?, reason?, warning?}`. `warning` names the hardware the worker will hold while busy (the model's auto-lease: `uses` in the registry) and where that is already in use. Sharing never refuses a start; only an exclusive hold on the resource does (e.g. a profiling run). `state` is `running` (capacity reserved, worker starting), `queued` (waiting for capacity; `reason` says why), `pending_approval`, `backlog` (denied but kept as an unassigned card), `busy` (no model in the role's chain has room now; nothing was created, `reason` names the full resources and who holds them) or `denied`. When nothing has room, `queue` picks `queued` (true) or `busy` (false); unset follows `limits.when_full` for agents, and the user's delegations always queue. `resume` (with `role`) continues the worker session of one of your finished tasks: same harness (the role's models are narrowed to it), same worktree if it still exists, and `task` is the follow-up. A task whose worker was running when the broker stopped is requeued the same way on the next start (`resume_kind: "restart"`). |
-| `send` | `{to, text, mode?: "prompt"\|"steer"\|"follow_up", task_id?}` | `{message_id, delivered: bool}` — `to` is an agent id or `user` |
+| `send` | `{to, text, mode?: "prompt"\|"steer"\|"follow_up", task_id?}` | `{message_id, delivered: bool, to?, via?, note?}` — `to` is an agent id, a session's name (when only one has it), a session id, or `user`. `via` is how it gets there (see `Agent.reach`); `delivered` is false when the recipient only sees it the next time it looks at its inbox, and `note` says so |
 | `inbox` | `{since?: cursor}` | `{items: [Event], cursor}` — events addressed to the caller: `message`, `answer`, `question` (to caller), `task.result`, `approval.decided` for its requests |
 | `wait` | `{ids?: [agent or task ids], me?: bool, cursor?: int, timeout_s?: 60 (max 300)}` | `{events: [Event], cursor, timed_out}` — blocks until a matching event after `cursor`. `me` matches the caller's inbox events. `ids` matches events whose `agent` or `task` is in the list. With neither, any event. |
 | `ask` | `{to: "user"\|agent id, question, options?: [string], task_id?}` | `{question_id}` — answer arrives as an `answer` event to the asker |
@@ -130,7 +130,9 @@ Replays events after `since`, then live. Heartbeat comment every 15 s.
 
 ```jsonc
 Agent    {id, kind: "attached"|"spawned", harness, model, role, cwd, project?, pid, state, task_id, parent, name,
-          started_at, usage: {input_tokens, output_tokens, cost_usd}, turns}
+          started_at, usage: {input_tokens, output_tokens, cost_usd}, turns, session?, reach?}
+          // reach: how a message gets to it: worker (spawned) | listening (it runs a wait) | opencode (a prompt
+          // through opencode's service) | terminal (typed into its tmux pane) | inbox (when it next looks)
           // state: idle | working | waiting_user | waiting_peer | queued | exited
 Task     {id, title, body, state, role, agent_id, created_by, project_dir, project?, worktree, chain: [agent ids],
           outcome, result, created_at, updated_at, budget: {max_turns, max_tokens, max_minutes},
